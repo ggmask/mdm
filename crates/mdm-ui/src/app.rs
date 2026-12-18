@@ -1151,7 +1151,7 @@ impl eframe::App for MdmApp {
             )
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     let s = &self.snapshot.stats;
 
                     mini_speedometer(
@@ -1302,8 +1302,13 @@ impl eframe::App for MdmApp {
                 });
             });
 
-        // Right Details Inspector Panel if a task is selected.
-        if let Some(sel_id) = self.selected_task_id.clone()
+        // Right Details Inspector Panel on list views if a task is selected.
+        let show_inspector = !matches!(
+            self.active_page,
+            NavPage::Dashboard | NavPage::Scheduler | NavPage::Settings
+        );
+        if show_inspector
+            && let Some(sel_id) = self.selected_task_id.clone()
             && let Some(task) = self.snapshot.tasks.iter().find(|t| t.id == sel_id).cloned()
         {
             let segs = self
@@ -1322,7 +1327,9 @@ impl eframe::App for MdmApp {
             };
             let mut close_req = false;
             egui::Panel::right("mdm_details_panel")
-                .default_size(350.0)
+                .default_size(340.0)
+                .min_size(280.0)
+                .max_size(400.0)
                 .resizable(true)
                 .show(ui, |ui| {
                     task_details_panel(

@@ -201,10 +201,18 @@ pub fn parse_version_line(kind: ManagedEngineKind, output: &str) -> Option<Strin
         ManagedEngineKind::YtDlp => Some(first_line.to_string()),
         ManagedEngineKind::Aria2 => first_line.split_whitespace().last().map(String::from),
         ManagedEngineKind::Ffmpeg => {
-            // Examples: "ffmpeg version 7.1-essentials_build-www.gyan.dev ..." or "ffprobe version 7.1 ..."
+            // Examples: "ffmpeg version 7.1-essentials_build-www.gyan.dev ..." or "ffmpeg version N-123456-g..."
             let raw = first_line.split_whitespace().nth(2).unwrap_or(first_line);
-            let clean = raw.split('-').next().unwrap_or(raw).trim_start_matches('n');
-            Some(clean.to_string())
+            let clean = if raw.starts_with("N-") {
+                raw.split('-').take(2).collect::<Vec<_>>().join("-")
+            } else {
+                raw.split('-')
+                    .next()
+                    .unwrap_or(raw)
+                    .trim_start_matches('n')
+                    .to_string()
+            };
+            Some(clean)
         }
         ManagedEngineKind::Deno => {
             // Example: "deno 2.3.1 (stable, release, x86_64-pc-windows-msvc)"

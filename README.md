@@ -4,6 +4,22 @@ A fast, lightweight, native Windows desktop download manager written in Rust usi
 
 ---
 
+## Screenshots
+
+### All Downloads (HTTP, Video & Torrents)
+![All Downloads view showing HTTP, video, and torrent tasks](docs/screenshots/downloads.png)
+
+### Live Dashboard & Component Health
+![Dashboard view with live throughput graph and component health badges](docs/screenshots/dashboard.png)
+
+### Automated Queue & Bandwidth Scheduler
+![Scheduler view for recurring start and pause windows](docs/screenshots/scheduler.png)
+
+### Settings & Verified Component Manager
+![Settings Components view for yt-dlp, FFmpeg, aria2, and Deno](docs/screenshots/components.png)
+
+---
+
 ## Features
 
 ### Direct HTTP / HTTPS / FTP Engine
@@ -88,6 +104,9 @@ cargo run -p mdm-app
 
 # Run minimized to the Windows system tray
 cargo run -p mdm-app -- --minimized
+
+# Run with custom portable data and download directories
+cargo run -p mdm-app -- --data-dir D:\MDM\data --downloads-dir D:\MDM\Downloads
 
 # Build optimized release binary (outputs target\release\mdm.exe)
 cargo build --release -p mdm-app

@@ -54,9 +54,9 @@ pub fn render_dashboard_page(
     ui.add_space(12.0);
 
     let s = &snap.stats;
-    ui.horizontal_wrapped(|ui| {
+    ui.columns(4, |cols| {
         stat_card(
-            ui,
+            &mut cols[0],
             palette,
             "Active Transfers",
             &s.active_count.to_string(),
@@ -64,7 +64,7 @@ pub fn render_dashboard_page(
             palette.accent,
         );
         stat_card(
-            ui,
+            &mut cols[1],
             palette,
             "Download Speed",
             &format_speed(s.current_download_bps),
@@ -75,7 +75,7 @@ pub fn render_dashboard_page(
             palette.accent,
         );
         stat_card(
-            ui,
+            &mut cols[2],
             palette,
             "Upload Speed",
             &format_speed(s.current_upload_bps),
@@ -83,14 +83,11 @@ pub fn render_dashboard_page(
             palette.info,
         );
         stat_card(
-            ui,
+            &mut cols[3],
             palette,
             "Completed",
             &s.completed_count.to_string(),
-            Some(&format!(
-                "{} total downloaded",
-                format_bytes(s.total_downloaded_bytes)
-            )),
+            Some(&format!("{} saved", format_bytes(s.total_downloaded_bytes))),
             palette.success,
         );
     });

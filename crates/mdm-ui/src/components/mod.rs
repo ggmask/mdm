@@ -137,7 +137,7 @@ pub fn stat_card(
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
-            ui.set_min_width(155.0);
+            ui.set_min_width(ui.available_width().max(155.0));
             ui.horizontal(|ui| {
                 let (dot_rect, _) = ui.allocate_exact_size(vec2(7.0, 7.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 3.5, accent);
@@ -244,7 +244,7 @@ pub fn mini_speedometer(
     current_bps: u64,
     peak_bps: u64,
 ) -> egui::Response {
-    let desired = vec2(32.0, 20.0);
+    let desired = vec2(30.0, 18.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
 
     const KB: u64 = 1024;
@@ -269,8 +269,8 @@ pub fn mini_speedometer(
         .max(1);
 
     let frac = (current_bps as f32 / scale_max as f32).clamp(0.0, 1.0);
-    let center = egui::pos2(rect.center().x, rect.bottom() - 3.5);
-    let radius = 11.0_f32;
+    let center = egui::pos2(rect.center().x, rect.bottom() - 3.0);
+    let radius = 10.0_f32;
     let track_col = if palette.dark {
         Color32::from_rgb(44, 52, 65)
     } else {

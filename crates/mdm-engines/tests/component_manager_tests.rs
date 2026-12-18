@@ -440,3 +440,23 @@ fn aria2_pinned_sha256_and_registry_selection() {
         Some("67d015301eef0b612191212d564c5bb0a14b5b9c4796b76454276a4d28d9b288")
     );
 }
+
+#[test]
+fn ffmpeg_version_parser_handles_release_and_git_builds() {
+    assert_eq!(
+        mdm_engines::components::verify::parse_version_line(
+            ManagedEngineKind::Ffmpeg,
+            "ffmpeg version 7.1-essentials_build-www.gyan.dev Copyright (c) 2000-2024",
+        )
+        .as_deref(),
+        Some("7.1")
+    );
+    assert_eq!(
+        mdm_engines::components::verify::parse_version_line(
+            ManagedEngineKind::Ffmpeg,
+            "ffmpeg version N-129398-g8b1234abcd-20261201 Copyright (c) 2000-2026",
+        )
+        .as_deref(),
+        Some("N-129398")
+    );
+}

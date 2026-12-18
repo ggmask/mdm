@@ -368,7 +368,7 @@ pub fn task_details_panel(
 
 fn kv_row(ui: &mut Ui, palette: &MdmPalette, k: &str, v: &str) {
     ui.label(RichText::new(k).size(12.0).color(palette.text_muted));
-    ui.label(RichText::new(v).size(12.0).color(palette.text_primary));
+    ui.add(egui::Label::new(RichText::new(v).size(12.0).color(palette.text_primary)).wrap());
     ui.end_row();
 }
 
