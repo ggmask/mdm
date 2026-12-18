@@ -1,0 +1,80 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mdm-models",
+    "crates/mdm-database",
+    "crates/mdm-engines",
+    "crates/mdm-core",
+    "crates/mdm-ui",
+    "app",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "A fast, native Windows desktop download manager for HTTP, online video/audio, and torrents built with Rust, egui, Tokio, and SQLite."
+repository = "https://github.com/ggmask/mdm"
+readme = "README.md"
+keywords = ["download-manager", "torrent", "yt-dlp", "egui", "windows"]
+categories = ["gui", "network-programming"]
+
+[workspace.dependencies]
+mdm-models = { path = "crates/mdm-models" }
+mdm-database = { path = "crates/mdm-database" }
+mdm-engines = { path = "crates/mdm-engines" }
+mdm-core = { path = "crates/mdm-core" }
+mdm-ui = { path = "crates/mdm-ui" }
+
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "system_fonts", "wgpu", "accesskit", "clipboard"] }
+egui = "0.38.1"
+egui_plot = "0.39.0"
+
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
+futures-util = "0.3.34"
+async-trait = "0.1.92"
+bytes = "1.10"
+
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "json", "stream", "socks", "system-proxy"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "backup"] }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+
+tracing = "0.1"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "chrono"] }
+
+anyhow = "1.0"
+thiserror = "2.0"
+
+chrono = { version = "0.4.46", features = ["serde"] }
+uuid = { version = "1.29", features = ["v4", "serde"] }
+url = { version = "2.5.9", features = ["serde"] }
+sha2 = "0.11.3"
+flate2 = "1.1"
+hex = "0.4"
+base64 = "0.22"
+mime_guess = "2.0.5"
+directories = "6.0.0"
+resvg = { version = "0.51.0", default-features = false }
+
+rfd = { version = "0.18.0", default-features = false }
+sysinfo = { version = "0.40.5", default-features = false, features = ["disk", "network", "system"] }
+arboard = { version = "3.7.0", default-features = false }
+tray-icon = { version = "0.28.0", default-features = false }
+muda = { version = "0.22.3", default-features = false }
+
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Memory",
+    "Win32_System_Shutdown",
+    "Win32_System_Threading",
+] }
+
+axum = "0.8"
+tempfile = "3"

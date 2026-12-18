@@ -1,0 +1,2029 @@
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, vec2};
+use mdm_core::{DownloadManager, ManagerSnapshot};
+use mdm_models::{
+    AccentColor, AppEvent, ClipboardCandidate, DownloadEngineKind, ErrorCategory,
+    ManagedEngineKind, NewHttpDownloadRequest, NewTorrentDownloadRequest, NewVideoDownloadRequest,
+    Priority, QueueKind, ThemeMode, TorrentPreview, VideoAnalysis,
+};
+use muda::{Menu, MenuEvent, MenuId, MenuItem};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
+use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use crate::components::{
+    UiCommand, format_speed, icon_label_button, mini_speedometer, primary_icon_button,
+    secondary_icon_button,
+};
+use crate::icons::{Icon, IconName};
+use crate::pages::dashboard_page::{DashboardAction, render_dashboard_page};
+use crate::pages::downloads_list::{ListFilterState, ListScope, render_downloads_list};
+use crate::pages::queue_page::{QueuePageAction, render_queue_page};
+use crate::pages::scheduler_page::{
+    SchedulerPageAction, SchedulerPageState, render_scheduler_page,
+};
+use crate::pages::settings_page::{
+    SettingsPageAction, SettingsPageState, SettingsSection, render_settings_page,
+};
+use crate::pages::torrents_page::{EngineTab, render_engine_downloads_page};
+use crate::pages::{NavPage, PageRenderCtx};
+use crate::theme::MdmPalette;
+use crate::widgets::{
+    AddHttpDialogState, AddHttpModalAction, AddUrlMode, DuplicateResolution,
+    FirstLaunchModalAction, RefreshUrlAction, RefreshUrlDialogState, ToastItem, render_toasts,
+    show_add_http_modal, show_clipboard_prompt_modal, show_duplicate_prompt_modal,
+    show_first_launch_engine_modal, show_refresh_url_modal, task_details_panel,
+};
+
+enum AsyncResult {
+    Snapshot(Box<ManagerSnapshot>),
+    VideoAnalyzed {
+        request_id: u64,
+        result: Result<VideoAnalysis, mdm_models::StructuredError>,
+    },
+    TorrentInspected(Result<TorrentPreview, mdm_models::StructuredError>),
+    DuplicateConflict(Box<NewHttpDownloadRequest>, String),
+    Toast {
+        title: String,
+        body: String,
+        is_error: bool,
+    },
+    SettingsSaved,
+    DatabaseRestored,
+}
+
+struct TrayBundle {
+    _tray: TrayIcon,
+    open_id: MenuId,
+    pause_all_id: MenuId,
+    resume_all_id: MenuId,
+    exit_id: MenuId,
+}
+
+pub struct MdmApp {
+    manager: Arc<DownloadManager>,
+    rt: Handle,
+    snapshot: ManagerSnapshot,
+    snapshot_in_flight: bool,
+    last_snapshot_req: Instant,
+    async_tx: mpsc::UnboundedSender<AsyncResult>,
+    async_rx: mpsc::UnboundedReceiver<AsyncResult>,
+    event_rx: tokio::sync::broadcast::Receiver<AppEvent>,
+
+    active_page: NavPage,
+    brand_texture: Option<egui::TextureHandle>,
+    list_filter: ListFilterState,
+    direct_tab: EngineTab,
+    video_tab: EngineTab,
+    torrent_tab: EngineTab,
+    queue_kind: QueueKind,
+    scheduler_state: SchedulerPageState,
+    settings_state: SettingsPageState,
+
+    selected_task_id: Option<String>,
+    details_speed_input: String,
+    torrent_selected_draft: Option<(String, BTreeSet<usize>)>,
+    add_http_modal: AddHttpDialogState,
+    refresh_url_modal: RefreshUrlDialogState,
+    duplicate_prompt: Option<(NewHttpDownloadRequest, String)>,
+    clipboard_candidate: Option<ClipboardCandidate>,
+    first_launch_modal_open: bool,
+    checked_first_launch: bool,
+
+    toasts: Vec<ToastItem>,
+    confirm_exit_open: bool,
+    force_exit: bool,
+    shutdown_started: bool,
+    tray: Option<TrayBundle>,
+    cached_events: Arc<Mutex<(String, Vec<mdm_models::TaskEventRecord>)>>,
+    last_palette_key: Option<(ThemeMode, AccentColor, bool, bool)>,
+    cached_palette: Option<MdmPalette>,
+}
+
+impl MdmApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        manager: Arc<DownloadManager>,
+        rt: Handle,
+        start_minimized: bool,
+    ) -> Self {
+        let initial_snapshot = rt.block_on(manager.snapshot());
+        let default_dir = initial_snapshot
+            .settings
+            .general
+            .default_download_dir
+            .clone();
+        let torrent_dir = initial_snapshot.settings.torrent.download_dir.clone();
+        let default_conns = initial_snapshot.settings.downloads.default_connections;
+
+        let (async_tx, async_rx) = mpsc::unbounded_channel();
+        let event_rx = manager.events().subscribe();
+
+        let tray = create_system_tray().ok();
+        let brand_texture = Some(cc.egui_ctx.load_texture(
+            "mdm_brand_logo",
+            crate::branding::brand_color_image(64),
+            egui::TextureOptions::LINEAR,
+        ));
+
+        if start_minimized {
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        Self {
+            manager,
+            rt,
+            snapshot: initial_snapshot,
+            snapshot_in_flight: false,
+            last_snapshot_req: Instant::now(),
+            async_tx,
+            async_rx,
+            event_rx,
+            active_page: NavPage::AllDownloads,
+            brand_texture,
+            list_filter: ListFilterState::default(),
+            direct_tab: EngineTab::All,
+            video_tab: EngineTab::All,
+            torrent_tab: EngineTab::All,
+            queue_kind: QueueKind::General,
+            scheduler_state: SchedulerPageState::default(),
+            settings_state: SettingsPageState::default(),
+            selected_task_id: None,
+            details_speed_input: "0".to_string(),
+            torrent_selected_draft: None,
+            add_http_modal: AddHttpDialogState::new(default_dir, torrent_dir, default_conns),
+            refresh_url_modal: RefreshUrlDialogState::default(),
+            duplicate_prompt: None,
+            clipboard_candidate: None,
+            first_launch_modal_open: false,
+            checked_first_launch: false,
+            toasts: Vec::new(),
+            confirm_exit_open: false,
+            force_exit: false,
+            shutdown_started: false,
+            tray,
+            cached_events: Arc::new(Mutex::new((String::new(), Vec::new()))),
+            last_palette_key: None,
+            cached_palette: None,
+        }
+    }
+
+    fn request_snapshot(&mut self) {
+        if self.snapshot_in_flight {
+            return;
+        }
+        self.snapshot_in_flight = true;
+        self.last_snapshot_req = Instant::now();
+        let mgr = self.manager.clone();
+        let tx = self.async_tx.clone();
+        self.rt.spawn(async move {
+            let snap = mgr.snapshot().await;
+            let _ = tx.send(AsyncResult::Snapshot(Box::new(snap)));
+        });
+    }
+
+    fn submit_http_request(&self, req: NewHttpDownloadRequest) {
+        let mgr = self.manager.clone();
+        let tx = self.async_tx.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = mgr.add_http_download(req.clone()).await {
+                if e.category == ErrorCategory::DuplicateConflict {
+                    let _ = tx.send(AsyncResult::DuplicateConflict(
+                        Box::new(req),
+                        e.technical_details,
+                    ));
+                } else {
+                    let _ = tx.send(AsyncResult::Toast {
+                        title: "Invalid Download".into(),
+                        body: if e.suggested_action.is_empty() {
+                            e.message
+                        } else {
+                            format!("{}\n{}", e.message, e.suggested_action)
+                        },
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
+    fn push_toast(
+        &mut self,
+        time: f64,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        is_error: bool,
+    ) {
+        self.toasts.push(ToastItem {
+            title: title.into(),
+            body: body.into(),
+            is_error,
+            expires_at: time + 5.0,
+        });
+    }
+
+    fn spawn_install_component(&self, kind: ManagedEngineKind) {
+        let mgr = self.manager.clone();
+        let tx = self.async_tx.clone();
+        self.rt.spawn(async move {
+            match mgr.install_or_update_component(kind).await {
+                Ok(info) => {
+                    let ver = info.version.unwrap_or_else(|| "ready".to_string());
+                    let _ = tx.send(AsyncResult::Toast {
+                        title: format!("{} Ready", kind.label()),
+                        body: format!("Installed & verified ({ver})"),
+                        is_error: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AsyncResult::Toast {
+                        title: format!("{} Install Failed", kind.label()),
+                        body: e.to_string(),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
+    fn spawn_install_all_missing(&self) {
+        let mgr = self.manager.clone();
+        let tx = self.async_tx.clone();
+        self.rt.spawn(async move {
+            let results = mgr.install_all_missing_components().await;
+            let mut ok_count = 0usize;
+            let mut errs = Vec::new();
+            for (kind, res) in results {
+                match res {
+                    Ok(_) => ok_count += 1,
+                    Err(e) => errs.push(format!("{}: {e}", kind.label())),
+                }
+            }
+            if errs.is_empty() {
+                let _ = tx.send(AsyncResult::Toast {
+                    title: "Components Installed".into(),
+                    body: format!("{ok_count} missing component(s) installed and verified."),
+                    is_error: false,
+                });
+            } else {
+                let _ = tx.send(AsyncResult::Toast {
+                    title: "Component Setup Issues".into(),
+                    body: errs.join(" | "),
+                    is_error: true,
+                });
+            }
+        });
+    }
+
+    fn poll_background(&mut self, ctx: &egui::Context, now_time: f64) {
+        while let Ok(res) = self.async_rx.try_recv() {
+            match res {
+                AsyncResult::Snapshot(snap) => {
+                    self.snapshot = *snap;
+                    self.snapshot_in_flight = false;
+                }
+                AsyncResult::VideoAnalyzed { request_id, result } => {
+                    if request_id == self.add_http_modal.analyze_request_id {
+                        self.add_http_modal.analyzing = false;
+                        match result {
+                            Ok(analysis) => {
+                                if analysis.is_playlist {
+                                    self.add_http_modal.analyze_playlist = true;
+                                }
+                                self.add_http_modal.analysis = Some(analysis);
+                                self.add_http_modal.analysis_error = None;
+                            }
+                            Err(err) => {
+                                self.add_http_modal.analysis_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AsyncResult::TorrentInspected(Ok(preview)) => {
+                    self.add_http_modal.loading_torrent_preview = false;
+                    self.add_http_modal.torrent_preview = Some(preview);
+                    self.add_http_modal.torrent_error = None;
+                }
+                AsyncResult::TorrentInspected(Err(err)) => {
+                    self.add_http_modal.loading_torrent_preview = false;
+                    self.add_http_modal.torrent_error = Some(err);
+                }
+                AsyncResult::DuplicateConflict(req, existing_path) => {
+                    self.duplicate_prompt = Some((*req, existing_path));
+                }
+                AsyncResult::Toast {
+                    title,
+                    body,
+                    is_error,
+                } => {
+                    self.push_toast(now_time, title, body, is_error);
+                }
+                AsyncResult::SettingsSaved => {
+                    self.request_snapshot();
+                    self.push_toast(now_time, "Settings Saved", "Preferences persisted.", false);
+                }
+                AsyncResult::DatabaseRestored => {
+                    self.settings_state.draft = None;
+                    self.request_snapshot();
+                    self.push_toast(
+                        now_time,
+                        "Database Restored",
+                        "Backup loaded and active state refreshed.",
+                        false,
+                    );
+                }
+            }
+        }
+
+        while let Ok(ev) = self.event_rx.try_recv() {
+            match ev {
+                AppEvent::ClipboardUrlDetected(cand) => {
+                    let clip_cfg = &self.snapshot.settings.clipboard;
+                    let confirm_dl = self.snapshot.settings.general.confirm_before_download;
+                    if cand.detected_engine == DownloadEngineKind::Http
+                        && clip_cfg.auto_add_direct_links
+                        && !confirm_dl
+                    {
+                        let req = NewHttpDownloadRequest {
+                            url: cand.url.clone(),
+                            filename: None,
+                            save_dir: None,
+                            connections: None,
+                            priority: Priority::Normal,
+                            max_speed_bps: None,
+                            checksum_sha256: None,
+                            custom_headers: Default::default(),
+                            user_agent: None,
+                            referer: None,
+                            cookies: None,
+                            auth_username: None,
+                            auth_password: None,
+                            auth_header: None,
+                            proxy_url: None,
+                            auto_start: true,
+                            auto_extract_archive: false,
+                            duplicate_override: None,
+                        };
+                        self.submit_http_request(req);
+                        self.push_toast(now_time, "Clipboard Download Added", cand.url, false);
+                    } else if !clip_cfg.ask_before_downloading && !confirm_dl {
+                        let mgr = self.manager.clone();
+                        let tx = self.async_tx.clone();
+                        match cand.detected_engine {
+                            DownloadEngineKind::Http => {
+                                let req = NewHttpDownloadRequest {
+                                    url: cand.url.clone(),
+                                    filename: None,
+                                    save_dir: None,
+                                    connections: None,
+                                    priority: Priority::Normal,
+                                    max_speed_bps: None,
+                                    checksum_sha256: None,
+                                    custom_headers: Default::default(),
+                                    user_agent: None,
+                                    referer: None,
+                                    cookies: None,
+                                    auth_username: None,
+                                    auth_password: None,
+                                    auth_header: None,
+                                    proxy_url: None,
+                                    auto_start: true,
+                                    auto_extract_archive: false,
+                                    duplicate_override: None,
+                                };
+                                self.submit_http_request(req);
+                            }
+                            DownloadEngineKind::Video => {
+                                let v = self.snapshot.settings.video.clone();
+                                let req = NewVideoDownloadRequest {
+                                    url: cand.url.clone(),
+                                    title: None,
+                                    save_dir: None,
+                                    quality: v.default_quality,
+                                    custom_format_id: None,
+                                    output_format: v.default_video_format,
+                                    audio_only: false,
+                                    audio_format: v.default_audio_format,
+                                    audio_bitrate_kbps: Some(v.default_audio_bitrate_kbps),
+                                    embed_subtitles: v.download_subtitles_by_default,
+                                    external_subtitles: false,
+                                    auto_subtitles: false,
+                                    subtitle_lang: v.subtitle_language,
+                                    embed_thumbnail: v.embed_thumbnail,
+                                    embed_metadata: v.embed_metadata,
+                                    embed_chapters: true,
+                                    playlist_selected_indices: Vec::new(),
+                                    playlist_entries: Vec::new(),
+                                    playlist_title: None,
+                                    organize_playlist_folder: v.organize_playlists_in_folders,
+                                    uploader: None,
+                                    duration_secs: None,
+                                    thumbnail_url: None,
+                                    cookies_from_browser: None,
+                                    cookies_file_path: None,
+                                    custom_headers: Default::default(),
+                                    auto_start: true,
+                                };
+                                self.rt.spawn(async move {
+                                    if let Err(e) = mgr.add_video_downloads(req).await {
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: "Clipboard Video Error".into(),
+                                            body: e.message,
+                                            is_error: true,
+                                        });
+                                    }
+                                });
+                            }
+                            DownloadEngineKind::Torrent => {
+                                let is_file = PathBuf::from(&cand.url).exists();
+                                let req = NewTorrentDownloadRequest {
+                                    source: cand.url.clone(),
+                                    is_torrent_file: is_file,
+                                    name: None,
+                                    save_dir: None,
+                                    selected_file_indices: Vec::new(),
+                                    files: Vec::new(),
+                                    max_download_bps: None,
+                                    max_upload_bps: None,
+                                    seed_ratio_limit: None,
+                                    seed_time_limit_mins: None,
+                                    auto_start: true,
+                                };
+                                self.rt.spawn(async move {
+                                    if let Err(e) = mgr.add_torrent_download(req).await {
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: "Clipboard Torrent Error".into(),
+                                            body: e.message,
+                                            is_error: true,
+                                        });
+                                    }
+                                });
+                            }
+                        }
+                    } else {
+                        self.clipboard_candidate = Some(cand);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+                AppEvent::Notification {
+                    title,
+                    body,
+                    is_error,
+                } => {
+                    self.push_toast(now_time, title, body, is_error);
+                }
+                AppEvent::EngineHealthUpdated(engines) => {
+                    if !self.checked_first_launch {
+                        self.checked_first_launch = true;
+                        if engines.iter().any(|e| {
+                            e.kind != ManagedEngineKind::Deno
+                                && (!e.healthy || !e.secondary_binaries_ok)
+                        }) {
+                            self.first_launch_modal_open = true;
+                        }
+                    }
+                    self.snapshot.engines = engines;
+                }
+                AppEvent::ComponentOperationProgress {
+                    kind, op, progress, ..
+                } => {
+                    if let Some(eng) = self.snapshot.engines.iter_mut().find(|e| e.kind == kind) {
+                        eng.active_op = Some(op);
+                        eng.op_progress = progress;
+                    }
+                }
+                AppEvent::TaskCompleted { .. } | AppEvent::TaskFailed { .. } => {
+                    self.request_snapshot();
+                }
+                AppEvent::TaskUpdated(_) | AppEvent::TaskAdded(_) | AppEvent::TaskRemoved(_) => {
+                    self.request_snapshot();
+                }
+                AppEvent::AutoExitCountdown(cd) => {
+                    self.snapshot.auto_exit_countdown_secs = cd;
+                }
+                AppEvent::AutoExitRequested => {
+                    self.force_exit = true;
+                    self.tray = None;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                AppEvent::QueueCompleted => {
+                    self.request_snapshot();
+                }
+            }
+        }
+
+        self.toasts.retain(|t| t.expires_at > now_time);
+
+        if let Some(ref tray) = self.tray {
+            while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    ..
+                } = ev
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            }
+            while let Ok(ev) = MenuEvent::receiver().try_recv() {
+                if ev.id == tray.open_id {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                } else if ev.id == tray.pause_all_id {
+                    let mgr = self.manager.clone();
+                    self.rt.spawn(async move {
+                        mgr.pause_all().await;
+                    });
+                } else if ev.id == tray.resume_all_id {
+                    let mgr = self.manager.clone();
+                    self.rt.spawn(async move {
+                        mgr.resume_all().await;
+                    });
+                } else if ev.id == tray.exit_id {
+                    self.force_exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn execute_commands(&mut self, ctx: &egui::Context, commands: Vec<UiCommand>) {
+        for cmd in commands {
+            let mgr = self.manager.clone();
+            let tx = self.async_tx.clone();
+            match cmd {
+                UiCommand::StartTask(id) => {
+                    self.rt.spawn(async move {
+                        if let Err(e) = mgr.start_task(&id).await {
+                            let _ = tx.send(AsyncResult::Toast {
+                                title: "Start Failed".into(),
+                                body: e.message,
+                                is_error: true,
+                            });
+                        }
+                    });
+                }
+                UiCommand::PauseTask(id) => {
+                    self.rt.spawn(async move {
+                        let _ = mgr.pause_task(&id).await;
+                    });
+                }
+                UiCommand::ResumeTask(id) => {
+                    self.rt.spawn(async move {
+                        if let Err(e) = mgr.resume_task(&id).await {
+                            let _ = tx.send(AsyncResult::Toast {
+                                title: "Resume Failed".into(),
+                                body: e.message,
+                                is_error: true,
+                            });
+                        }
+                    });
+                }
+                UiCommand::CancelTask(id) => {
+                    self.rt.spawn(async move {
+                        let _ = mgr.cancel_task(&id).await;
+                    });
+                }
+                UiCommand::RetryTask(id) => {
+                    self.rt.spawn(async move {
+                        let _ = mgr.retry_task(&id).await;
+                    });
+                }
+                UiCommand::RemoveTask { id, delete_file } => {
+                    if self.selected_task_id.as_deref() == Some(&id) {
+                        self.selected_task_id = None;
+                    }
+                    self.rt.spawn(async move {
+                        let _ = mgr.remove_task(&id, delete_file).await;
+                    });
+                }
+                UiCommand::SetPriority { id, priority } => {
+                    self.rt.spawn(async move {
+                        mgr.set_task_priority(&id, priority).await;
+                    });
+                }
+                UiCommand::SetTaskSpeedLimit { id, limit_bps } => {
+                    self.rt.spawn(async move {
+                        mgr.set_task_speed_limit(&id, limit_bps).await;
+                    });
+                }
+                UiCommand::OpenFile(id) => {
+                    self.rt.spawn(async move {
+                        if let Err(e) = mgr.open_file(&id).await {
+                            let _ = tx.send(AsyncResult::Toast {
+                                title: "Open File".into(),
+                                body: e.to_string(),
+                                is_error: true,
+                            });
+                        }
+                    });
+                }
+                UiCommand::OpenFolder(id) => {
+                    self.rt.spawn(async move {
+                        let _ = mgr.open_containing_folder(&id).await;
+                    });
+                }
+                UiCommand::CopyUrl(url) => {
+                    ctx.copy_text(url);
+                }
+                UiCommand::SelectTaskDetails(id) => {
+                    if let Some(t) = self.snapshot.tasks.iter().find(|t| t.id == id) {
+                        self.details_speed_input = t
+                            .max_speed_bps
+                            .map(|b| (b / 1024).to_string())
+                            .unwrap_or_else(|| "0".to_string());
+                    }
+                    self.torrent_selected_draft = None;
+                    self.selected_task_id = Some(id);
+                }
+                UiCommand::OpenRefreshUrlModal(id) => {
+                    if let Some(t) = self.snapshot.tasks.iter().find(|t| t.id == id) {
+                        self.refresh_url_modal = RefreshUrlDialogState {
+                            open: true,
+                            task_id: t.id.clone(),
+                            task_name: t.name.clone(),
+                            new_url: t.url.clone(),
+                            referer: match &t.metadata {
+                                mdm_models::EngineMetadata::Http(hm) => {
+                                    hm.referer.clone().unwrap_or_default()
+                                }
+                                _ => String::new(),
+                            },
+                            cookies: String::new(),
+                            auth_header: String::new(),
+                        };
+                    }
+                }
+                UiCommand::VerifyTaskSha256(id) => {
+                    self.rt.spawn(async move {
+                        match mgr.verify_completed_task_sha256(&id).await {
+                            Ok(hash) => {
+                                let _ = tx.send(AsyncResult::Toast {
+                                    title: "SHA-256 Verified".into(),
+                                    body: hash,
+                                    is_error: false,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AsyncResult::Toast {
+                                    title: "Verification Failed".into(),
+                                    body: e.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    });
+                }
+                UiCommand::UpdateTorrentFiles {
+                    id,
+                    selected_indices,
+                } => {
+                    self.rt.spawn(async move {
+                        match mgr
+                            .update_torrent_selected_files(&id, selected_indices)
+                            .await
+                        {
+                            Ok(_) => {
+                                let _ = tx.send(AsyncResult::Toast {
+                                    title: "Torrent Files Updated".into(),
+                                    body: "Applied selected files to aria2.".into(),
+                                    is_error: false,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AsyncResult::Toast {
+                                    title: "Update Failed".into(),
+                                    body: e.message,
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    });
+                }
+                UiCommand::MoveCompletedFile { id, dir } => {
+                    self.rt.spawn(async move {
+                        match mgr.move_completed_file(&id, &dir).await {
+                            Ok(dest) => {
+                                let _ = tx.send(AsyncResult::Toast {
+                                    title: "File Moved".into(),
+                                    body: dest.to_string_lossy().to_string(),
+                                    is_error: false,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AsyncResult::Toast {
+                                    title: "Move Failed".into(),
+                                    body: e.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    });
+                }
+                UiCommand::StopTorrentSeeding(id) => {
+                    self.rt.spawn(async move {
+                        let _ = mgr.stop_torrent_seeding(&id).await;
+                    });
+                }
+                UiCommand::PauseAll => {
+                    self.rt.spawn(async move {
+                        mgr.pause_all().await;
+                    });
+                }
+                UiCommand::ResumeAll => {
+                    self.rt.spawn(async move {
+                        mgr.resume_all().await;
+                    });
+                }
+                UiCommand::ClearFailedAndCancelled => {
+                    self.rt.spawn(async move {
+                        match mgr.clear_failed_and_cancelled().await {
+                            Ok(count) => {
+                                let _ = tx.send(AsyncResult::Toast {
+                                    title: "Cleared Failed & Cancelled".into(),
+                                    body: format!("Removed {count} failed/cancelled item(s)."),
+                                    is_error: false,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AsyncResult::Toast {
+                                    title: "Clear Failed".into(),
+                                    body: e.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    });
+                }
+                UiCommand::ClearHistory => {
+                    self.rt.spawn(async move {
+                        match mgr.clear_finished_and_history().await {
+                            Ok(count) => {
+                                let _ = tx.send(AsyncResult::Toast {
+                                    title: "History Cleared".into(),
+                                    body: format!(
+                                        "Cleared {count} finished task(s) and download history (kept active & queued)."
+                                    ),
+                                    is_error: false,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AsyncResult::Toast {
+                                    title: "Clear History Failed".into(),
+                                    body: e.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    });
+                }
+                UiCommand::OpenAddHttpModal(url_opt) => {
+                    self.add_http_modal.save_dir =
+                        self.snapshot.settings.general.default_download_dir.clone();
+                    self.add_http_modal.torrent_save_dir =
+                        self.snapshot.settings.torrent.download_dir.clone();
+                    self.add_http_modal.connections =
+                        self.snapshot.settings.downloads.default_connections;
+                    self.add_http_modal
+                        .apply_video_settings(&self.snapshot.settings.video);
+                    self.add_http_modal.mode = AddUrlMode::Auto;
+                    self.add_http_modal.url_last_edited_at = None;
+                    self.add_http_modal.pending_analyze_url.clear();
+                    self.add_http_modal.analyze_playlist = false;
+                    if let Some(u) = url_opt {
+                        let clean = u.trim().trim_matches('"').to_string();
+                        self.add_http_modal.analyze_playlist =
+                            mdm_engines::ytdlp::is_explicit_playlist_url(&clean);
+                        self.add_http_modal.url = clean.clone();
+                        self.add_http_modal.last_analyzed_url.clear();
+                        self.add_http_modal.analysis = None;
+                        self.add_http_modal.analysis_error = None;
+                        self.add_http_modal.last_inspected_torrent.clear();
+                        self.add_http_modal.torrent_preview = None;
+                        self.add_http_modal.torrent_error = None;
+                        self.add_http_modal.torrent_is_file = PathBuf::from(&clean).exists();
+                    }
+                    self.add_http_modal.open = true;
+                }
+                UiCommand::OpenAddDirectModal(url_opt) => {
+                    self.add_http_modal.save_dir =
+                        self.snapshot.settings.general.default_download_dir.clone();
+                    self.add_http_modal.torrent_save_dir =
+                        self.snapshot.settings.torrent.download_dir.clone();
+                    self.add_http_modal.connections =
+                        self.snapshot.settings.downloads.default_connections;
+                    self.add_http_modal.mode = AddUrlMode::Direct;
+                    if let Some(u) = url_opt {
+                        self.add_http_modal.url = u.trim().trim_matches('"').to_string();
+                    }
+                    self.add_http_modal.open = true;
+                }
+                UiCommand::OpenAddVideoModal(url_opt) => {
+                    self.add_http_modal.save_dir =
+                        self.snapshot.settings.general.default_download_dir.clone();
+                    self.add_http_modal.torrent_save_dir =
+                        self.snapshot.settings.torrent.download_dir.clone();
+                    self.add_http_modal.connections =
+                        self.snapshot.settings.downloads.default_connections;
+                    self.add_http_modal
+                        .apply_video_settings(&self.snapshot.settings.video);
+                    self.add_http_modal.mode = AddUrlMode::Video;
+                    self.add_http_modal.url_last_edited_at = None;
+                    self.add_http_modal.pending_analyze_url.clear();
+                    self.add_http_modal.analyze_playlist = false;
+                    if let Some(u) = url_opt {
+                        let clean = u.trim().trim_matches('"').to_string();
+                        self.add_http_modal.analyze_playlist =
+                            mdm_engines::ytdlp::is_explicit_playlist_url(&clean);
+                        self.add_http_modal.url = clean;
+                        self.add_http_modal.last_analyzed_url.clear();
+                        self.add_http_modal.analysis = None;
+                        self.add_http_modal.analysis_error = None;
+                    }
+                    self.add_http_modal.open = true;
+                }
+                UiCommand::OpenAddTorrentModal(src_opt) => {
+                    self.add_http_modal.save_dir =
+                        self.snapshot.settings.general.default_download_dir.clone();
+                    self.add_http_modal.torrent_save_dir =
+                        self.snapshot.settings.torrent.download_dir.clone();
+                    self.add_http_modal.connections =
+                        self.snapshot.settings.downloads.default_connections;
+                    self.add_http_modal.mode = AddUrlMode::Torrent;
+                    if let Some(s) = src_opt {
+                        let clean = s.trim().trim_matches('"').to_string();
+                        let is_file = PathBuf::from(&clean).exists();
+                        self.add_http_modal.url = clean.clone();
+                        self.add_http_modal.torrent_is_file = is_file;
+                        self.add_http_modal.last_inspected_torrent = clean.clone();
+                        self.add_http_modal.torrent_preview = None;
+                        self.add_http_modal.torrent_error = None;
+                        self.add_http_modal.loading_torrent_preview = true;
+                        let mgr2 = self.manager.clone();
+                        let tx2 = self.async_tx.clone();
+                        self.rt.spawn(async move {
+                            let res = mgr2.preview_torrent(&clean, is_file).await;
+                            let _ = tx2.send(AsyncResult::TorrentInspected(res));
+                        });
+                    }
+                    self.add_http_modal.open = true;
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for MdmApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let now_time = ctx.input(|i| i.time);
+        self.poll_background(&ctx, now_time);
+
+        // Configurable UI refresh frequency when active, low-power polling when idle.
+        let hz = self
+            .snapshot
+            .settings
+            .appearance
+            .ui_updates_per_sec
+            .clamp(2, 15) as u64;
+        let active_work = self.snapshot.stats.active_count > 0
+            || self.snapshot.engines.iter().any(|e| e.active_op.is_some())
+            || self.snapshot.auto_exit_countdown_secs.is_some()
+            || !self.toasts.is_empty();
+        let interval = if active_work {
+            Duration::from_millis(1000 / hz)
+        } else {
+            Duration::from_millis(1000)
+        };
+        if self.last_snapshot_req.elapsed() >= interval {
+            let latest_ver = self.manager.current_state_version();
+            if active_work || latest_ver != self.snapshot.state_version {
+                self.request_snapshot();
+            } else {
+                self.last_snapshot_req = Instant::now();
+            }
+        }
+        ctx.request_repaint_after(interval);
+
+        // Handle window close request (minimize to tray or confirm active downloads).
+        if ctx.input(|i| i.viewport().close_requested()) && !self.force_exit {
+            if self.snapshot.settings.general.minimize_to_tray {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else if self
+                .snapshot
+                .settings
+                .general
+                .confirm_before_exit_with_active
+                && self.snapshot.stats.active_count > 0
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm_exit_open = true;
+            } else if !self.shutdown_started {
+                self.shutdown_started = true;
+                let mgr = self.manager.clone();
+                self.rt.block_on(mgr.shutdown());
+            }
+        } else if self.force_exit && !self.shutdown_started {
+            self.shutdown_started = true;
+            let mgr = self.manager.clone();
+            self.rt.block_on(mgr.shutdown());
+        }
+
+        // Handle drag-and-drop (.torrent / .txt URLs).
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            let path = file.path();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "torrent" {
+                let p_str = path.to_string_lossy().to_string();
+                self.execute_commands(&ctx, vec![UiCommand::OpenAddTorrentModal(Some(p_str))]);
+            } else if ext == "txt"
+                && let Ok(text) = std::fs::read_to_string(path)
+            {
+                self.add_http_modal.mode = AddUrlMode::Batch;
+                self.add_http_modal.batch_urls = text;
+                self.add_http_modal.open = true;
+            }
+        }
+
+        // Keyboard shortcuts.
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
+            self.execute_commands(&ctx, vec![UiCommand::OpenAddHttpModal(None)]);
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::P)) {
+            self.execute_commands(&ctx, vec![UiCommand::PauseAll]);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.selected_task_id = None;
+        }
+
+        let os_dark = ctx.style_of(egui::Theme::Dark).visuals.dark_mode;
+        let app_cfg = &self.snapshot.settings.appearance;
+        let palette_key = (app_cfg.theme, app_cfg.accent, os_dark, app_cfg.compact_mode);
+        if self.last_palette_key != Some(palette_key) || self.cached_palette.is_none() {
+            let pal = MdmPalette::from_settings(app_cfg, os_dark);
+            pal.apply_to_ctx(&ctx, app_cfg.compact_mode);
+            self.cached_palette = Some(pal);
+            self.last_palette_key = Some(palette_key);
+        }
+        let palette = self
+            .cached_palette
+            .clone()
+            .expect("cached palette initialized");
+
+        let mut commands = Vec::new();
+
+        // Sidebar Navigation
+        egui::Panel::left("mdm_sidebar")
+            .resizable(false)
+            .exact_size(208.0)
+            .frame(
+                Frame::new()
+                    .fill(palette.bg_sidebar)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .inner_margin(Margin::symmetric(12, 16)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(ref tex) = self.brand_texture {
+                        ui.add(
+                            egui::Image::new((tex.id(), vec2(32.0, 32.0)))
+                                .corner_radius(CornerRadius::same(8)),
+                        );
+                    } else {
+                        let (badge_r, _) =
+                            ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(badge_r, CornerRadius::same(8), palette.accent);
+                        Icon::new(IconName::Download)
+                            .size(18.0)
+                            .color(palette.accent_fg)
+                            .paint_in(ui, badge_r);
+                    }
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("MDM")
+                                .size(15.5)
+                                .strong()
+                                .color(palette.text_primary),
+                        );
+                        ui.label(
+                            RichText::new("Download Manager")
+                                .size(10.5)
+                                .color(palette.text_muted),
+                        );
+                    });
+                });
+
+                ui.add_space(14.0);
+                ui.scope(|ui| {
+                    ui.set_width(ui.available_width());
+                    if primary_icon_button(ui, &palette, IconName::Plus, "New Download").clicked() {
+                        commands.push(UiCommand::OpenAddHttpModal(None));
+                    }
+                });
+                ui.add_space(14.0);
+
+                let nav_count = |page: NavPage| -> Option<(usize, Color32)> {
+                    match page {
+                        NavPage::AllDownloads if !self.snapshot.tasks.is_empty() => {
+                            Some((self.snapshot.tasks.len(), palette.text_muted))
+                        }
+                        NavPage::Directs => {
+                            let n = self
+                                .snapshot
+                                .tasks
+                                .iter()
+                                .filter(|t| t.engine == mdm_models::DownloadEngineKind::Http)
+                                .count();
+                            (n > 0).then_some((n, palette.text_muted))
+                        }
+                        NavPage::Websites => {
+                            let n = self
+                                .snapshot
+                                .tasks
+                                .iter()
+                                .filter(|t| t.engine == mdm_models::DownloadEngineKind::Video)
+                                .count();
+                            (n > 0).then_some((n, palette.text_muted))
+                        }
+                        NavPage::Torrents => {
+                            let n = self
+                                .snapshot
+                                .tasks
+                                .iter()
+                                .filter(|t| t.engine == mdm_models::DownloadEngineKind::Torrent)
+                                .count();
+                            (n > 0).then_some((n, palette.text_muted))
+                        }
+                        NavPage::Queue if self.snapshot.stats.queued_count > 0 => {
+                            Some((self.snapshot.stats.queued_count, palette.warning))
+                        }
+                        NavPage::Failed if self.snapshot.stats.failed_count > 0 => {
+                            Some((self.snapshot.stats.failed_count, palette.danger))
+                        }
+                        _ => None,
+                    }
+                };
+
+                let mut draw_nav_item = |ui: &mut egui::Ui, page: NavPage| {
+                    let selected = self.active_page == page;
+                    let fill = if selected {
+                        palette.accent_soft
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let text_col = if selected {
+                        palette.accent
+                    } else {
+                        palette.text_secondary
+                    };
+
+                    let resp = Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                Icon::new(page.icon()).size(20.0).color(text_col).paint(ui);
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(page.label()).size(13.0).color(text_col),
+                                );
+                                if let Some((cnt, badge_col)) = nav_count(page) {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(cnt.to_string())
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(badge_col),
+                                            );
+                                        },
+                                    );
+                                }
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                    if resp.clicked() {
+                        self.active_page = page;
+                    }
+                    ui.add_space(2.0);
+                };
+
+                for &page in NavPage::all() {
+                    if page != NavPage::Settings {
+                        draw_nav_item(ui, page);
+                    }
+                }
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    draw_nav_item(ui, NavPage::Settings);
+                });
+            });
+
+        // Minimal Bottom Status Bar with Speedometer & Auto-Exit
+        egui::Panel::bottom("mdm_status_bar")
+            .exact_size(34.0)
+            .frame(
+                Frame::new()
+                    .fill(palette.bg_sidebar)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .inner_margin(Margin::symmetric(14, 5)),
+            )
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let s = &self.snapshot.stats;
+
+                    mini_speedometer(
+                        ui,
+                        &palette,
+                        s.current_download_bps,
+                        s.session_peak_download_bps,
+                    );
+                    Icon::new(IconName::ArrowDown)
+                        .size(13.5)
+                        .color(palette.accent)
+                        .paint(ui);
+                    ui.label(
+                        RichText::new(format_speed(s.current_download_bps))
+                            .size(11.5)
+                            .strong()
+                            .color(if s.current_download_bps > 0 {
+                                palette.accent
+                            } else {
+                                palette.text_primary
+                            }),
+                    );
+
+                    ui.label(RichText::new("·").size(11.5).color(palette.text_muted));
+
+                    Icon::new(IconName::ArrowUp)
+                        .size(13.5)
+                        .color(palette.info)
+                        .paint(ui);
+                    ui.label(
+                        RichText::new(format_speed(s.current_upload_bps))
+                            .size(11.5)
+                            .color(palette.info),
+                    );
+
+                    ui.label(RichText::new("·").size(11.5).color(palette.text_muted));
+
+                    if s.active_count > 0 {
+                        Icon::new(IconName::LoaderCircle)
+                            .size(13.5)
+                            .color(palette.accent)
+                            .paint_spinning(ui);
+                    } else {
+                        Icon::new(IconName::Download)
+                            .size(13.5)
+                            .color(palette.text_muted)
+                            .paint(ui);
+                    }
+                    let queue_txt = if s.queued_count > 0 {
+                        format!("{} active · {} queued", s.active_count, s.queued_count)
+                    } else {
+                        format!("{} active", s.active_count)
+                    };
+                    ui.label(
+                        RichText::new(queue_txt)
+                            .size(11.5)
+                            .color(palette.text_secondary),
+                    );
+
+                    ui.label(RichText::new("·").size(11.5).color(palette.text_muted));
+
+                    let net_col = if s.network_online {
+                        palette.success
+                    } else {
+                        palette.danger
+                    };
+                    Icon::new(if s.network_online {
+                        IconName::Wifi
+                    } else {
+                        IconName::WifiOff
+                    })
+                    .size(13.5)
+                    .color(net_col)
+                    .paint(ui);
+                    ui.label(
+                        RichText::new(if s.network_online { "Online" } else { "Offline" })
+                            .size(11.5)
+                            .color(net_col),
+                    );
+
+                    // Right: Minimal Auto Exit control (flush right, icon left of text)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(cd) = self.snapshot.auto_exit_countdown_secs {
+                            if secondary_icon_button(ui, &palette, IconName::X, "Cancel").clicked() {
+                                let mgr = self.manager.clone();
+                                self.rt.spawn(async move {
+                                    mgr.arm_auto_exit_after_finish(false).await;
+                                });
+                            }
+                            let cd_txt = format!("Exiting in {cd}s");
+                            let galley = ui.painter().layout_no_wrap(
+                                cd_txt.clone(),
+                                egui::FontId::proportional(11.5),
+                                palette.danger,
+                            );
+                            let w = 13.5 + 6.0 + galley.size().x + 16.0;
+                            let (pill_rect, _) =
+                                ui.allocate_exact_size(vec2(w, 24.0), egui::Sense::hover());
+                            ui.painter().rect_filled(
+                                pill_rect,
+                                CornerRadius::same(6),
+                                Color32::from_rgba_unmultiplied(
+                                    palette.danger.r(),
+                                    palette.danger.g(),
+                                    palette.danger.b(),
+                                    26,
+                                ),
+                            );
+                            let ic_rect = egui::Rect::from_center_size(
+                                egui::pos2(pill_rect.left() + 8.0 + 6.75, pill_rect.center().y),
+                                vec2(13.5, 13.5),
+                            );
+                            Icon::new(IconName::Power)
+                                .size(13.5)
+                                .color(palette.danger)
+                                .paint_in(ui, ic_rect);
+                            ui.painter().galley(
+                                egui::pos2(
+                                    pill_rect.left() + 8.0 + 19.5,
+                                    pill_rect.center().y - galley.size().y * 0.5,
+                                ),
+                                galley,
+                                palette.danger,
+                            );
+                        } else {
+                            let armed = self.snapshot.auto_exit_armed;
+                            let lbl = if armed { "Auto Exit: On" } else { "Auto Exit" };
+                            let resp = icon_label_button(
+                                ui,
+                                &palette,
+                                Some(IconName::Power),
+                                lbl,
+                                armed,
+                                24.0,
+                            )
+                            .on_hover_text(
+                                "Auto Exit After Finish: automatically close MDM completely when all downloads complete",
+                            );
+
+                            if resp.clicked() {
+                                let mgr = self.manager.clone();
+                                self.rt.spawn(async move {
+                                    mgr.arm_auto_exit_after_finish(!armed).await;
+                                });
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Right Details Inspector Panel if a task is selected.
+        if let Some(sel_id) = self.selected_task_id.clone()
+            && let Some(task) = self.snapshot.tasks.iter().find(|t| t.id == sel_id).cloned()
+        {
+            let segs = self
+                .snapshot
+                .segments
+                .get(&sel_id)
+                .cloned()
+                .unwrap_or_default();
+            let events = {
+                let mut cache = self.cached_events.lock().expect("events cache lock");
+                if cache.0 != sel_id {
+                    cache.0 = sel_id.clone();
+                    cache.1 = self.manager.list_task_events(&sel_id);
+                }
+                cache.1.clone()
+            };
+            let mut close_req = false;
+            egui::Panel::right("mdm_details_panel")
+                .default_size(350.0)
+                .resizable(true)
+                .show(ui, |ui| {
+                    task_details_panel(
+                        ui,
+                        &palette,
+                        &task,
+                        &segs,
+                        &events,
+                        &mut self.details_speed_input,
+                        &mut self.torrent_selected_draft,
+                        &mut commands,
+                        &mut close_req,
+                    );
+                });
+            if close_req {
+                self.selected_task_id = None;
+            }
+        }
+
+        // Main Content Area.
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(palette.bg_app)
+                    .inner_margin(Margin::symmetric(24, 20)),
+            )
+            .show(ui, |ui| match self.active_page {
+                NavPage::Dashboard => {
+                    match render_dashboard_page(
+                        ui,
+                        &palette,
+                        &self.snapshot,
+                        self.selected_task_id.as_deref(),
+                        &mut commands,
+                    ) {
+                        DashboardAction::None => {}
+                        DashboardAction::OpenComponentsSettings => {
+                            self.active_page = NavPage::Settings;
+                            self.settings_state.section = SettingsSection::Components;
+                        }
+                        DashboardAction::GoToAllDownloads => {
+                            self.active_page = NavPage::AllDownloads;
+                        }
+                    }
+                }
+                NavPage::AllDownloads => {
+                    let page_ctx = PageRenderCtx {
+                        palette: &palette,
+                        snap: &self.snapshot,
+                        selected_task: self.selected_task_id.as_deref(),
+                        brand_tex: self.brand_texture.as_ref(),
+                    };
+                    render_downloads_list(
+                        ui,
+                        &page_ctx,
+                        ListScope::All,
+                        &mut self.list_filter,
+                        &mut commands,
+                    );
+                }
+                NavPage::Completed => {
+                    let page_ctx = PageRenderCtx {
+                        palette: &palette,
+                        snap: &self.snapshot,
+                        selected_task: self.selected_task_id.as_deref(),
+                        brand_tex: self.brand_texture.as_ref(),
+                    };
+                    render_downloads_list(
+                        ui,
+                        &page_ctx,
+                        ListScope::CompletedOnly,
+                        &mut self.list_filter,
+                        &mut commands,
+                    );
+                }
+                NavPage::Failed => {
+                    let page_ctx = PageRenderCtx {
+                        palette: &palette,
+                        snap: &self.snapshot,
+                        selected_task: self.selected_task_id.as_deref(),
+                        brand_tex: self.brand_texture.as_ref(),
+                    };
+                    render_downloads_list(
+                        ui,
+                        &page_ctx,
+                        ListScope::FailedOnly,
+                        &mut self.list_filter,
+                        &mut commands,
+                    );
+                }
+                NavPage::Directs => {
+                    let page_ctx = PageRenderCtx {
+                        palette: &palette,
+                        snap: &self.snapshot,
+                        selected_task: self.selected_task_id.as_deref(),
+                        brand_tex: self.brand_texture.as_ref(),
+                    };
+                    render_engine_downloads_page(
+                        ui,
+                        &page_ctx,
+                        mdm_models::DownloadEngineKind::Http,
+                        &mut self.direct_tab,
+                        &mut commands,
+                    );
+                }
+                NavPage::Websites => {
+                    let page_ctx = PageRenderCtx {
+                        palette: &palette,
+                        snap: &self.snapshot,
+                        selected_task: self.selected_task_id.as_deref(),
+                        brand_tex: self.brand_texture.as_ref(),
+                    };
+                    render_engine_downloads_page(
+                        ui,
+                        &page_ctx,
+                        mdm_models::DownloadEngineKind::Video,
+                        &mut self.video_tab,
+                        &mut commands,
+                    );
+                }
+                NavPage::Torrents => {
+                    let page_ctx = PageRenderCtx {
+                        palette: &palette,
+                        snap: &self.snapshot,
+                        selected_task: self.selected_task_id.as_deref(),
+                        brand_tex: self.brand_texture.as_ref(),
+                    };
+                    render_engine_downloads_page(
+                        ui,
+                        &page_ctx,
+                        mdm_models::DownloadEngineKind::Torrent,
+                        &mut self.torrent_tab,
+                        &mut commands,
+                    );
+                }
+                NavPage::Queue => {
+                    match render_queue_page(
+                        ui,
+                        &palette,
+                        &self.snapshot,
+                        &mut self.queue_kind,
+                        &mut commands,
+                    ) {
+                        QueuePageAction::None => {}
+                        QueuePageAction::SetQueueState(kind, st) => {
+                            let mgr = self.manager.clone();
+                            self.rt.spawn(async move {
+                                mgr.queue_set_state(kind, st).await;
+                            });
+                        }
+                        QueuePageAction::MoveUp(id) => {
+                            let mgr = self.manager.clone();
+                            self.rt.spawn(async move {
+                                mgr.queue_move_up(&id).await;
+                            });
+                        }
+                        QueuePageAction::MoveDown(id) => {
+                            let mgr = self.manager.clone();
+                            self.rt.spawn(async move {
+                                mgr.queue_move_down(&id).await;
+                            });
+                        }
+                        QueuePageAction::UpdateConfig(cfg) => {
+                            let mgr = self.manager.clone();
+                            self.rt.spawn(async move {
+                                mgr.update_queue_config(cfg).await;
+                            });
+                        }
+                    }
+                }
+                NavPage::Scheduler => {
+                    match render_scheduler_page(
+                        ui,
+                        &palette,
+                        &self.snapshot,
+                        &mut self.scheduler_state,
+                    ) {
+                        SchedulerPageAction::None => {}
+                        SchedulerPageAction::Upsert(rule) => {
+                            let mgr = self.manager.clone();
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                if let Err(e) = mgr.upsert_schedule(rule).await {
+                                    let _ = tx.send(AsyncResult::Toast {
+                                        title: "Schedule Error".into(),
+                                        body: e.to_string(),
+                                        is_error: true,
+                                    });
+                                }
+                            });
+                        }
+                        SchedulerPageAction::Delete(id) => {
+                            let mgr = self.manager.clone();
+                            self.rt.spawn(async move {
+                                let _ = mgr.delete_schedule(&id).await;
+                            });
+                        }
+                    }
+                }
+                NavPage::Settings => {
+                    let logs = self.manager.recent_logs();
+                    match render_settings_page(
+                        ui,
+                        &palette,
+                        &self.snapshot,
+                        &mut self.settings_state,
+                        &logs,
+                    ) {
+                        SettingsPageAction::None => {}
+                        SettingsPageAction::Save(new_settings) => {
+                            let mgr = self.manager.clone();
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                match mgr.update_settings(*new_settings).await {
+                                    Ok(_) => {
+                                        let _ = tx.send(AsyncResult::SettingsSaved);
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: "Save Failed".into(),
+                                            body: e.to_string(),
+                                            is_error: true,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        SettingsPageAction::ResetDefaults => {
+                            let mgr = self.manager.clone();
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                let _ = mgr.reset_settings().await;
+                                let _ = tx.send(AsyncResult::SettingsSaved);
+                            });
+                        }
+                        SettingsPageAction::RefreshComponents(remote) => {
+                            let mgr = self.manager.clone();
+                            self.rt.spawn(async move {
+                                mgr.refresh_engines(remote).await;
+                            });
+                        }
+                        SettingsPageAction::InstallOrUpdateComponent(kind) => {
+                            self.spawn_install_component(kind);
+                        }
+                        SettingsPageAction::InstallAllMissingComponents => {
+                            self.spawn_install_all_missing();
+                        }
+                        SettingsPageAction::RepairComponent(kind) => {
+                            let mgr = self.manager.clone();
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                match mgr.repair_component(kind).await {
+                                    Ok(info) => {
+                                        let ver =
+                                            info.version.unwrap_or_else(|| "healthy".to_string());
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: format!("{} Repaired", kind.label()),
+                                            body: format!("Verified & healthy ({ver})"),
+                                            is_error: false,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: format!("{} Repair Failed", kind.label()),
+                                            body: e.to_string(),
+                                            is_error: true,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        SettingsPageAction::RollbackComponent(kind) => {
+                            let mgr = self.manager.clone();
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                match mgr.rollback_component(kind).await {
+                                    Ok(info) => {
+                                        let ver =
+                                            info.version.unwrap_or_else(|| "previous".to_string());
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: "Rollback Complete".into(),
+                                            body: format!("{} rolled back to {ver}", kind.label()),
+                                            is_error: false,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: "Rollback Failed".into(),
+                                            body: e.to_string(),
+                                            is_error: true,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        SettingsPageAction::UninstallComponent(kind) => {
+                            let mgr = self.manager.clone();
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                match mgr.uninstall_component(kind).await {
+                                    Ok(_) => {
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: format!("{} Uninstalled", kind.label()),
+                                            body: "Managed component files removed.".into(),
+                                            is_error: false,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: "Uninstall Failed".into(),
+                                            body: e.to_string(),
+                                            is_error: true,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        SettingsPageAction::BackupDatabase(dest) => {
+                            match self.manager.backup_database(&dest) {
+                                Ok(_) => self.push_toast(
+                                    now_time,
+                                    "Database Backed Up",
+                                    dest.to_string_lossy(),
+                                    false,
+                                ),
+                                Err(e) => {
+                                    self.push_toast(now_time, "Backup Failed", e.to_string(), true)
+                                }
+                            }
+                        }
+                        SettingsPageAction::RestoreDatabase(src) => {
+                            let mgr = self.manager.clone();
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                match mgr.restore_database(&src).await {
+                                    Ok(_) => {
+                                        let _ = tx.send(AsyncResult::DatabaseRestored);
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: "Restore Failed".into(),
+                                            body: e.to_string(),
+                                            is_error: true,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        SettingsPageAction::ExportJsonConfig(dest) => {
+                            let mgr = self.manager.clone();
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                match mgr.export_settings_and_history_json(&dest).await {
+                                    Ok(_) => {
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: "Backup Exported".into(),
+                                            body: dest.to_string_lossy().to_string(),
+                                            is_error: false,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: "Export Failed".into(),
+                                            body: e.to_string(),
+                                            is_error: true,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        SettingsPageAction::ExportDiagnostics(dest) => {
+                            let mgr = self.manager.clone();
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                match mgr.export_diagnostics(&dest).await {
+                                    Ok(_) => {
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: "Diagnostics Exported".into(),
+                                            body: dest.to_string_lossy().to_string(),
+                                            is_error: false,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: "Diagnostics Failed".into(),
+                                            body: e.to_string(),
+                                            is_error: true,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        SettingsPageAction::OpenDataDir(dir) => {
+                            #[cfg(windows)]
+                            let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                        }
+                    }
+                }
+            });
+
+        // Modals & Overlays.
+        match show_add_http_modal(&ctx, &palette, &mut self.add_http_modal) {
+            AddHttpModalAction::None => {}
+            AddHttpModalAction::AnalyzeVideo {
+                request_id,
+                url,
+                analyze_playlist,
+                cookies_from_browser,
+                cookies_file,
+                headers,
+            } => {
+                let mgr = self.manager.clone();
+                let tx = self.async_tx.clone();
+                self.rt.spawn(async move {
+                    let result = mgr
+                        .analyze_video(
+                            &url,
+                            analyze_playlist,
+                            cookies_from_browser,
+                            cookies_file,
+                            headers,
+                        )
+                        .await;
+                    let _ = tx.send(AsyncResult::VideoAnalyzed { request_id, result });
+                });
+            }
+            AddHttpModalAction::InspectTorrent { source, is_file } => {
+                let mgr = self.manager.clone();
+                let tx = self.async_tx.clone();
+                self.rt.spawn(async move {
+                    let res = mgr.preview_torrent(&source, is_file).await;
+                    let _ = tx.send(AsyncResult::TorrentInspected(res));
+                });
+            }
+            AddHttpModalAction::SubmitSingle(req) => {
+                self.active_page = NavPage::AllDownloads;
+                self.submit_http_request(req);
+            }
+            AddHttpModalAction::SubmitVideo(req) => {
+                self.active_page = NavPage::AllDownloads;
+                let mgr = self.manager.clone();
+                let tx = self.async_tx.clone();
+                self.rt.spawn(async move {
+                    match mgr.add_video_downloads(req).await {
+                        Ok(ids) if ids.len() > 1 => {
+                            let _ = tx.send(AsyncResult::Toast {
+                                title: "Playlist Queued".into(),
+                                body: format!("Queued {} videos from the playlist.", ids.len()),
+                                is_error: false,
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            let _ = tx.send(AsyncResult::Toast {
+                                title: "Video Download Error".into(),
+                                body: if e.suggested_action.is_empty() {
+                                    e.message
+                                } else {
+                                    format!("{}\n{}", e.message, e.suggested_action)
+                                },
+                                is_error: true,
+                            });
+                        }
+                    }
+                });
+            }
+            AddHttpModalAction::SubmitTorrent(req) => {
+                self.active_page = NavPage::AllDownloads;
+                let mgr = self.manager.clone();
+                let tx = self.async_tx.clone();
+                self.rt.spawn(async move {
+                    if let Err(e) = mgr.add_torrent_download(req).await {
+                        let _ = tx.send(AsyncResult::Toast {
+                            title: "Torrent Error".into(),
+                            body: e.message,
+                            is_error: true,
+                        });
+                    }
+                });
+            }
+            AddHttpModalAction::SubmitBatch {
+                urls,
+                save_dir,
+                torrent_dir,
+                connections,
+                auto_start,
+            } => {
+                self.active_page = NavPage::AllDownloads;
+                let mgr = self.manager.clone();
+                let tx = self.async_tx.clone();
+                self.rt.spawn(async move {
+                    let mut http_urls = Vec::new();
+                    for raw in urls {
+                        let clean = raw.trim().trim_matches('"').to_string();
+                        if clean.is_empty() || clean.starts_with('#') {
+                            continue;
+                        }
+                        match mdm_core::clipboard::classify_url(&clean) {
+                            Some(mdm_models::DownloadEngineKind::Video) => {
+                                let req = mdm_models::NewVideoDownloadRequest {
+                                    url: clean,
+                                    title: None,
+                                    save_dir: Some(save_dir.clone()),
+                                    quality: mdm_models::VideoQualityPreset::Fhd1080p,
+                                    custom_format_id: None,
+                                    output_format: mdm_models::VideoOutputFormat::Mp4,
+                                    audio_only: false,
+                                    audio_format: mdm_models::AudioOutputFormat::Mp3,
+                                    audio_bitrate_kbps: Some(192),
+                                    embed_subtitles: false,
+                                    external_subtitles: false,
+                                    auto_subtitles: false,
+                                    subtitle_lang: "en".to_string(),
+                                    embed_thumbnail: true,
+                                    embed_metadata: true,
+                                    embed_chapters: true,
+                                    playlist_selected_indices: Vec::new(),
+                                    playlist_entries: Vec::new(),
+                                    playlist_title: None,
+                                    organize_playlist_folder: true,
+                                    uploader: None,
+                                    duration_secs: None,
+                                    thumbnail_url: None,
+                                    cookies_from_browser: None,
+                                    cookies_file_path: None,
+                                    custom_headers: Default::default(),
+                                    auto_start,
+                                };
+                                if let Err(e) = mgr.add_video_download(req).await {
+                                    let _ = tx.send(AsyncResult::Toast {
+                                        title: "Batch Video Error".into(),
+                                        body: e.message,
+                                        is_error: true,
+                                    });
+                                }
+                            }
+                            Some(mdm_models::DownloadEngineKind::Torrent) => {
+                                let is_file = PathBuf::from(&clean).exists();
+                                let req = mdm_models::NewTorrentDownloadRequest {
+                                    source: clean,
+                                    is_torrent_file: is_file,
+                                    name: None,
+                                    save_dir: Some(torrent_dir.clone()),
+                                    selected_file_indices: Vec::new(),
+                                    files: Vec::new(),
+                                    max_download_bps: None,
+                                    max_upload_bps: None,
+                                    seed_ratio_limit: None,
+                                    seed_time_limit_mins: None,
+                                    auto_start,
+                                };
+                                if let Err(e) = mgr.add_torrent_download(req).await {
+                                    let _ = tx.send(AsyncResult::Toast {
+                                        title: "Batch Torrent Error".into(),
+                                        body: e.message,
+                                        is_error: true,
+                                    });
+                                }
+                            }
+                            _ => http_urls.push(clean),
+                        }
+                    }
+                    if !http_urls.is_empty() {
+                        mgr.import_http_urls(
+                            http_urls,
+                            Some(save_dir),
+                            Some(connections),
+                            auto_start,
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
+
+        show_clipboard_prompt_modal(&ctx, &palette, &mut self.clipboard_candidate, &mut commands);
+
+        match show_refresh_url_modal(&ctx, &palette, &mut self.refresh_url_modal) {
+            RefreshUrlAction::None => {}
+            RefreshUrlAction::Submit {
+                task_id,
+                new_url,
+                cookies,
+                referer,
+                auth_header,
+            } => {
+                let mgr = self.manager.clone();
+                let tx = self.async_tx.clone();
+                self.rt.spawn(async move {
+                    match mgr
+                        .refresh_task_url(&task_id, new_url, cookies, referer, auth_header)
+                        .await
+                    {
+                        Ok(_) => {
+                            let _ = tx.send(AsyncResult::Toast {
+                                title: "Download URL Refreshed".into(),
+                                body: "Press Resume / Retry to continue with the updated address."
+                                    .into(),
+                                is_error: false,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AsyncResult::Toast {
+                                title: "Refresh URL Failed".into(),
+                                body: e.message,
+                                is_error: true,
+                            });
+                        }
+                    }
+                });
+            }
+        }
+
+        match show_duplicate_prompt_modal(&ctx, &palette, &mut self.duplicate_prompt) {
+            DuplicateResolution::None => {}
+            DuplicateResolution::AutoRename(req) | DuplicateResolution::Overwrite(req) => {
+                self.submit_http_request(req);
+            }
+        }
+
+        match show_first_launch_engine_modal(
+            &ctx,
+            &palette,
+            &mut self.first_launch_modal_open,
+            &self.snapshot.engines,
+        ) {
+            FirstLaunchModalAction::None => {}
+            FirstLaunchModalAction::InstallOne(kind) => {
+                self.spawn_install_component(kind);
+            }
+            FirstLaunchModalAction::InstallAllMissing => {
+                self.spawn_install_all_missing();
+            }
+            FirstLaunchModalAction::Recheck => {
+                let mgr = self.manager.clone();
+                self.rt.spawn(async move {
+                    mgr.refresh_engines(false).await;
+                });
+            }
+            FirstLaunchModalAction::OpenComponentsSettings => {
+                self.active_page = NavPage::Settings;
+                self.settings_state.section = SettingsSection::Components;
+            }
+        }
+
+        if self.confirm_exit_open {
+            egui::Window::new("Confirm Exit")
+                .collapsible(false)
+                .resizable(false)
+                .show(&ctx, |ui| {
+                    ui.label("Downloads are currently active. Pause them safely and exit Mask Download Manager?");
+                    ui.horizontal(|ui| {
+                        if ui.button("Pause & Exit").clicked() {
+                            self.force_exit = true;
+                            self.confirm_exit_open = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if ui.button("Keep Running").clicked() {
+                            self.confirm_exit_open = false;
+                        }
+                    });
+                });
+        }
+
+        self.execute_commands(&ctx, commands);
+        render_toasts(&ctx, &palette, &self.toasts);
+    }
+}
+
+fn create_system_tray() -> anyhow::Result<TrayBundle> {
+    let menu = Menu::new();
+    let open_item = MenuItem::new("Open Mask Download Manager", true, None);
+    let pause_item = MenuItem::new("Pause All", true, None);
+    let resume_item = MenuItem::new("Resume All", true, None);
+    let exit_item = MenuItem::new("Exit", true, None);
+
+    let open_id = open_item.id().clone();
+    let pause_all_id = pause_item.id().clone();
+    let resume_all_id = resume_item.id().clone();
+    let exit_id = exit_item.id().clone();
+
+    menu.append_items(&[&open_item, &pause_item, &resume_item, &exit_item])?;
+
+    let icon = build_tray_icon()?;
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Mask Download Manager (MDM)")
+        .with_icon(icon)
+        .build()?;
+
+    Ok(TrayBundle {
+        _tray: tray,
+        open_id,
+        pause_all_id,
+        resume_all_id,
+        exit_id,
+    })
+}
+
+fn build_tray_icon() -> anyhow::Result<tray_icon::Icon> {
+    let size = 32_u32;
+    let rgba = crate::branding::render_brand_icon_rgba(size);
+    Ok(tray_icon::Icon::from_rgba(rgba, size, size)?)
+}

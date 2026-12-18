@@ -1,0 +1,23 @@
+[package]
+name = "mdm-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "mdm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+eframe.workspace = true
+egui.workspace = true
+mdm-core.workspace = true
+mdm-ui.workspace = true
+tokio.workspace = true
+tracing.workspace = true

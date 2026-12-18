@@ -1,0 +1,198 @@
+use egui::{RichText, Ui};
+use mdm_core::ManagerSnapshot;
+use mdm_models::{Priority, QueueConfig, QueueKind, QueueRunState};
+
+use crate::components::{
+    UiCommand, icon_action_button, primary_icon_button, secondary_icon_button, section_card,
+    status_badge,
+};
+use crate::icons::IconName;
+use crate::theme::MdmPalette;
+
+pub enum QueuePageAction {
+    None,
+    SetQueueState(QueueKind, QueueRunState),
+    MoveUp(String),
+    MoveDown(String),
+    UpdateConfig(QueueConfig),
+}
+
+pub fn render_queue_page(
+    ui: &mut Ui,
+    palette: &MdmPalette,
+    snap: &ManagerSnapshot,
+    selected_kind: &mut QueueKind,
+    commands: &mut Vec<UiCommand>,
+) -> QueuePageAction {
+    let mut action = QueuePageAction::None;
+
+    ui.label(
+        RichText::new("Queue Management")
+            .size(22.0)
+            .strong()
+            .color(palette.text_primary),
+    );
+    ui.label(
+        RichText::new("Centralized concurrency limits, queue ordering, and priority control")
+            .size(12.5)
+            .color(palette.text_muted),
+    );
+    ui.add_space(10.0);
+
+    section_card(ui, palette, |ui| {
+        let mut cfg = snap.queue_config.clone();
+        let mut changed = false;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Max General:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut cfg.max_simultaneous_general).range(1..=20))
+                .changed();
+            ui.separator();
+            ui.label("Max Video:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut cfg.max_simultaneous_video).range(1..=10))
+                .changed();
+            ui.separator();
+            ui.label("Max Torrents:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut cfg.max_simultaneous_torrent).range(1..=15))
+                .changed();
+            ui.separator();
+            ui.label("Max Connections:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut cfg.max_concurrent_connections).range(1..=128))
+                .changed();
+            ui.separator();
+            changed |= ui
+                .checkbox(&mut cfg.auto_start_next, "Auto-start next")
+                .changed();
+        });
+        if changed {
+            action = QueuePageAction::UpdateConfig(cfg);
+        }
+    });
+
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        for kind in [QueueKind::General, QueueKind::Video, QueueKind::Torrent] {
+            ui.selectable_value(selected_kind, kind, kind.label());
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let state = match *selected_kind {
+                QueueKind::General => snap.queue_config.general_state,
+                QueueKind::Video => snap.queue_config.video_state,
+                QueueKind::Torrent => snap.queue_config.torrent_state,
+            };
+            status_badge(
+                ui,
+                state.label(),
+                match state {
+                    QueueRunState::Running => palette.success,
+                    QueueRunState::Paused => palette.warning,
+                    QueueRunState::Stopped => palette.danger,
+                },
+            );
+            if secondary_icon_button(ui, palette, IconName::X, "Stop Queue").clicked() {
+                action = QueuePageAction::SetQueueState(*selected_kind, QueueRunState::Stopped);
+            }
+            if secondary_icon_button(ui, palette, IconName::Pause, "Pause Queue").clicked() {
+                action = QueuePageAction::SetQueueState(*selected_kind, QueueRunState::Paused);
+            }
+            if primary_icon_button(ui, palette, IconName::Play, "Start Queue").clicked() {
+                action = QueuePageAction::SetQueueState(*selected_kind, QueueRunState::Running);
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+    let items: Vec<_> = snap
+        .queue_items
+        .iter()
+        .filter(|i| i.queue_kind == *selected_kind)
+        .collect();
+
+    if items.is_empty() {
+        section_card(ui, palette, |ui| {
+            ui.label(RichText::new("No items in this queue.").color(palette.text_muted));
+        });
+    } else {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for item in items {
+                let task_opt = snap.tasks.iter().find(|t| t.id == item.task_id);
+                let title = task_opt.map(|t| t.name.as_str()).unwrap_or(&item.task_id);
+                let status_str = task_opt.map(|t| t.status.label()).unwrap_or("Unknown");
+                section_card(ui, palette, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("#{}", item.position))
+                                .monospace()
+                                .color(palette.text_muted),
+                        );
+                        ui.label(RichText::new(title).strong());
+                        status_badge(ui, status_str, palette.accent);
+                        status_badge(ui, item.priority.label(), palette.info);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_action_button(
+                                ui,
+                                palette,
+                                IconName::X,
+                                "Cancel / Remove from queue",
+                                palette.danger,
+                            )
+                            .clicked()
+                            {
+                                commands.push(UiCommand::CancelTask(item.task_id.clone()));
+                            }
+                            if icon_action_button(
+                                ui,
+                                palette,
+                                IconName::ChevronDown,
+                                "Move down",
+                                palette.text_primary,
+                            )
+                            .clicked()
+                            {
+                                action = QueuePageAction::MoveDown(item.task_id.clone());
+                            }
+                            if icon_action_button(
+                                ui,
+                                palette,
+                                IconName::ChevronUp,
+                                "Move up",
+                                palette.text_primary,
+                            )
+                            .clicked()
+                            {
+                                action = QueuePageAction::MoveUp(item.task_id.clone());
+                            }
+                            egui::ComboBox::from_id_salt(format!("q_prio_{}", item.task_id))
+                                .selected_text(item.priority.label())
+                                .show_ui(ui, |ui| {
+                                    for p in [
+                                        Priority::Critical,
+                                        Priority::High,
+                                        Priority::Normal,
+                                        Priority::Low,
+                                    ] {
+                                        if ui
+                                            .selectable_label(item.priority == p, p.label())
+                                            .clicked()
+                                        {
+                                            commands.push(UiCommand::SetPriority {
+                                                id: item.task_id.clone(),
+                                                priority: p,
+                                            });
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                });
+                ui.add_space(4.0);
+            }
+        });
+    }
+
+    action
+}
