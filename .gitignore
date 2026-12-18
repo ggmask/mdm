@@ -31,4 +31,5 @@ desktop.ini
 *.log
 *.mdm-partial
 *.tmp
-config.toml
+/config.toml
+!.cargo/config.toml
