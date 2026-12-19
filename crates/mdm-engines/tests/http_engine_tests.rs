@@ -775,8 +775,14 @@ async fn cross_origin_redirect_strips_authorization_and_cookie_headers() {
     let dest = tmp.path().join("redir.bin");
     let mut task = make_http_task(&format!("http://{addr_a}/start"), dest.clone(), 1, None);
     task.metadata = EngineMetadata::Http(HttpTaskMetadata {
-        cookies_protected: Some("session=secret_cookie".into()),
-        auth_header_protected: Some("Bearer super_secret_token".into()),
+        cookies_protected: Some(
+            mdm_database::credentials::protect_secret("session=secret_cookie")
+                .expect("protect cookie"),
+        ),
+        auth_header_protected: Some(
+            mdm_database::credentials::protect_secret("Bearer super_secret_token")
+                .expect("protect auth"),
+        ),
         requested_connections: 1,
         ..Default::default()
     });

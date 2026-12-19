@@ -2,8 +2,9 @@ use egui::{RichText, Ui};
 use mdm_models::{DownloadEngineKind, DownloadState, EngineMetadata};
 
 use crate::components::{
-    TaskRowOpts, UiCommand, empty_state_with_logo, format_duration, format_speed,
-    pill_filter_button, primary_icon_button, secondary_icon_button, status_badge, task_row_card,
+    TaskRowOpts, UiCommand, danger_icon_button, empty_state_with_logo, format_duration,
+    format_speed, pill_filter_button, primary_icon_button, secondary_icon_button, status_badge,
+    task_row_card,
 };
 use crate::icons::{Icon, IconName};
 use crate::pages::PageRenderCtx;
@@ -112,6 +113,18 @@ pub fn render_engine_downloads_page(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if primary_icon_button(ui, palette, cta_icon, cta_label).clicked() {
                 commands.push(new_download_cmd(engine_kind));
+            }
+            let has_active_engine_task = snap.tasks.iter().any(|t| {
+                t.engine == engine_kind
+                    && (t.status.is_active()
+                        || matches!(t.status, DownloadState::Queued | DownloadState::Pending))
+            });
+            if has_active_engine_task
+                && danger_icon_button(ui, palette, IconName::X, "Cancel All")
+                    .on_hover_text("Cancel all active and queued downloads in this section")
+                    .clicked()
+            {
+                commands.push(UiCommand::CancelAllActiveForEngine(engine_kind));
             }
         });
     });

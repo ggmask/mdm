@@ -1,7 +1,7 @@
 use egui::{Color32, CornerRadius, Margin, Stroke, Style, Visuals};
 use mdm_models::{AccentColor, AppearanceSettings, ThemeMode};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct MdmPalette {
     pub dark: bool,
     pub bg_app: Color32,
@@ -42,7 +42,11 @@ impl MdmPalette {
             accent.b(),
             if dark { 32 } else { 24 },
         );
-        let accent_fg = if dark {
+        // Pick black or white foreground based on relative luminance for WCAG contrast.
+        let lum = 0.2126 * (accent.r() as f32 / 255.0).powf(2.2)
+            + 0.7152 * (accent.g() as f32 / 255.0).powf(2.2)
+            + 0.0722 * (accent.b() as f32 / 255.0).powf(2.2);
+        let accent_fg = if lum > 0.35 {
             Color32::from_rgb(12, 18, 16)
         } else {
             Color32::WHITE

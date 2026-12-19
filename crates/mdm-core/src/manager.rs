@@ -58,6 +58,7 @@ pub struct ManagerSnapshot {
 
 type ComponentOpsMap =
     Arc<std::sync::RwLock<HashMap<ManagedEngineKind, (ComponentOp, Option<f32>)>>>;
+type ComponentCancelsMap = Arc<std::sync::RwLock<HashMap<ManagedEngineKind, CancellationToken>>>;
 
 pub struct DownloadManager {
     db: Database,
@@ -66,10 +67,12 @@ pub struct DownloadManager {
     tasks: Arc<RwLock<HashMap<DownloadId, DownloadTask>>>,
     segments: Arc<RwLock<HashMap<DownloadId, Vec<DownloadSegment>>>>,
     known_urls: Arc<RwLock<HashSet<String>>>,
+    retry_timers: Arc<Mutex<HashMap<DownloadId, tokio::task::AbortHandle>>>,
     queue: Arc<Mutex<QueueManager>>,
     schedules: Arc<RwLock<Vec<ScheduleRule>>>,
     engines_info: Arc<RwLock<Vec<EngineBinaryInfo>>>,
     component_ops: ComponentOpsMap,
+    component_cancels: ComponentCancelsMap,
     speed_history: Arc<Mutex<VecDeque<SpeedSample>>>,
     session_peaks: Arc<Mutex<(u64, u64)>>,
     network_online: Arc<RwLock<bool>>,
@@ -129,19 +132,23 @@ impl DownloadManager {
         let mut all_tasks = db.list_all_tasks()?;
 
         let mut task_map = HashMap::new();
-        let mut seg_map = HashMap::new();
+        let mut seg_map = db.list_all_segments().unwrap_or_default();
         let mut url_set = HashSet::new();
 
         for task in &mut all_tasks {
             if task.status == DownloadState::Completed && !task.file_path.exists() {
                 task.file_missing = true;
-                let _ = db.upsert_task(task);
+                if let Err(e) = db.upsert_task(task) {
+                    tracing::warn!(task_id = %task.id, error = %e, "Failed to persist missing-file flag");
+                }
+            }
+            if matches!(
+                task.status,
+                DownloadState::Completed | DownloadState::Failed | DownloadState::Cancelled
+            ) {
+                seg_map.remove(&task.id);
             }
             url_set.insert(task.url.clone());
-            let segs = db.list_segments(&task.id).unwrap_or_default();
-            if !segs.is_empty() {
-                seg_map.insert(task.id.clone(), segs);
-            }
             task_map.insert(task.id.clone(), task.clone());
         }
 
@@ -192,10 +199,12 @@ impl DownloadManager {
             tasks: Arc::new(RwLock::new(task_map)),
             segments: Arc::new(RwLock::new(seg_map)),
             known_urls: known_urls.clone(),
+            retry_timers: Arc::new(Mutex::new(HashMap::new())),
             queue: Arc::new(Mutex::new(queue)),
             schedules: Arc::new(RwLock::new(schedules)),
             engines_info: Arc::new(RwLock::new(cached_engines)),
             component_ops: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            component_cancels: Arc::new(std::sync::RwLock::new(HashMap::new())),
             speed_history: Arc::new(Mutex::new(VecDeque::with_capacity(600))),
             session_peaks: Arc::new(Mutex::new((0, 0))),
             network_online: Arc::new(RwLock::new(true)),
@@ -266,6 +275,9 @@ impl DownloadManager {
     }
 
     pub async fn snapshot(&self) -> ManagerSnapshot {
+        // Read state_version BEFORE copying collections so the snapshot never claims
+        // a newer version than the state it contains.
+        let state_version = self.current_state_version();
         let mut tasks: Vec<DownloadTask> = self.tasks.read().await.values().cloned().collect();
         tasks.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         let segments = self.segments.read().await.clone();
@@ -317,7 +329,7 @@ impl DownloadManager {
         }
 
         ManagerSnapshot {
-            state_version: self.current_state_version(),
+            state_version,
             tasks,
             segments,
             queue_config,
@@ -337,29 +349,33 @@ impl DownloadManager {
         req: NewHttpDownloadRequest,
     ) -> Result<DownloadId, StructuredError> {
         let settings = self.settings.read().await.clone();
-        let allow_local = self.is_local_allowed_in_tests().await;
+        let allow_local = self.is_local_allowed_in_tests();
         let (parsed_url, _) = validate_url(&req.url, settings.advanced.ftp_enabled, allow_local)?;
+
+        let protect_opt =
+            |raw: Option<&str>, field: &str| -> Result<Option<String>, StructuredError> {
+                match raw.filter(|s| !s.is_empty()) {
+                    Some(s) => protect_secret(s).map(Some).map_err(|e| {
+                        StructuredError::new(
+                            ErrorCategory::AuthenticationFailure,
+                            format!("Failed to securely encrypt {field}."),
+                            e.to_string(),
+                            "Retry saving credentials on Windows.",
+                            false,
+                        )
+                    }),
+                    None => Ok(None),
+                }
+            };
 
         let mut meta = HttpTaskMetadata {
             custom_headers: req.custom_headers,
             user_agent: req.user_agent,
             referer: req.referer,
-            cookies_protected: req
-                .cookies
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .and_then(|s| protect_secret(s).ok()),
+            cookies_protected: protect_opt(req.cookies.as_deref(), "cookies")?,
             auth_username: req.auth_username,
-            auth_password_protected: req
-                .auth_password
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .and_then(|s| protect_secret(s).ok()),
-            auth_header_protected: req
-                .auth_header
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .and_then(|s| protect_secret(s).ok()),
+            auth_password_protected: protect_opt(req.auth_password.as_deref(), "password")?,
+            auth_header_protected: protect_opt(req.auth_header.as_deref(), "authorization header")?,
             proxy_url: req.proxy_url,
             requested_connections: req
                 .connections
@@ -994,7 +1010,14 @@ impl DownloadManager {
         res
     }
 
+    async fn cancel_retry_timer(&self, id: &str) {
+        if let Some(handle) = self.retry_timers.lock().await.remove(id) {
+            handle.abort();
+        }
+    }
+
     pub async fn pause_task(&self, id: &str) -> Result<(), StructuredError> {
+        self.cancel_retry_timer(id).await;
         let (engine, was_queued) = {
             let mut tasks = self.tasks.write().await;
             let Some(task) = tasks.get_mut(id) else {
@@ -1059,6 +1082,7 @@ impl DownloadManager {
     }
 
     pub async fn cancel_task(&self, id: &str) -> Result<(), StructuredError> {
+        self.cancel_retry_timer(id).await;
         let (engine, is_active) = {
             let mut tasks = self.tasks.write().await;
             let Some(task) = tasks.get_mut(id) else {
@@ -1099,6 +1123,7 @@ impl DownloadManager {
     }
 
     pub async fn retry_task(&self, id: &str) -> Result<(), StructuredError> {
+        self.cancel_retry_timer(id).await;
         {
             let mut tasks = self.tasks.write().await;
             let Some(task) = tasks.get_mut(id) else {
@@ -1111,7 +1136,9 @@ impl DownloadManager {
             task.retry_count = 0;
             task.status = DownloadState::Queued;
             task.updated_at = Utc::now();
-            let _ = self.db.upsert_task(task);
+            if let Err(e) = self.db.upsert_task(task) {
+                tracing::warn!(task_id = %id, error = %e, "Failed to persist retry state");
+            }
             self.queue.lock().await.enqueue(task);
         }
         let _ = self.db.append_event(id, "retry", "Retry queued");
@@ -1147,7 +1174,56 @@ impl DownloadManager {
         }
     }
 
+    /// Cancels all active, queued, and pending downloads across all engines.
+    /// Paused downloads are preserved so users do not lose work they intend to resume.
+    pub async fn cancel_all_active(&self) -> usize {
+        self.cancel_active_matching(|_| true).await
+    }
+
+    /// Cancels all active, queued, and pending downloads belonging to `engine`.
+    pub async fn cancel_all_active_for_engine(&self, engine: DownloadEngineKind) -> usize {
+        self.cancel_active_matching(|t| t.engine == engine).await
+    }
+
+    /// Cancels all active, queued, and pending downloads belonging to `queue_kind`.
+    pub async fn cancel_all_active_in_queue(&self, queue_kind: QueueKind) -> usize {
+        let queue_ids: HashSet<DownloadId> = self
+            .queue
+            .lock()
+            .await
+            .items
+            .iter()
+            .filter(|item| item.queue_kind == queue_kind)
+            .map(|item| item.task_id.clone())
+            .collect();
+        self.cancel_active_matching(|t| queue_ids.contains(&t.id))
+            .await
+    }
+
+    async fn cancel_active_matching(&self, predicate: impl Fn(&DownloadTask) -> bool) -> usize {
+        let ids: Vec<DownloadId> = self
+            .tasks
+            .read()
+            .await
+            .values()
+            .filter(|t| {
+                (t.status.is_active()
+                    || matches!(t.status, DownloadState::Queued | DownloadState::Pending))
+                    && predicate(t)
+            })
+            .map(|t| t.id.clone())
+            .collect();
+        let mut cancelled = 0usize;
+        for id in ids {
+            if self.cancel_task(&id).await.is_ok() {
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
     pub async fn remove_task(&self, id: &str, delete_file: bool) -> Result<()> {
+        self.cancel_retry_timer(id).await;
         let task_opt = {
             let tasks = self.tasks.read().await;
             tasks.get(id).cloned()
@@ -1155,31 +1231,51 @@ impl DownloadManager {
         if let Some(task) = task_opt {
             if task.status.is_active() {
                 let _ = self.cancel_task(id).await;
+                // Wait briefly for engine worker to release file handle before deletion.
+                for _ in 0..20 {
+                    let active_now = self
+                        .tasks
+                        .read()
+                        .await
+                        .get(id)
+                        .is_some_and(|t| t.status.is_active());
+                    if !active_now {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
             }
             if delete_file {
                 let torrent_root = self.settings.read().await.torrent.download_dir.clone();
-                let is_protected_root = task.file_path == task.save_dir
-                    || task.file_path == self.default_downloads_dir
-                    || task.file_path == torrent_root;
-                if task.file_path.exists() {
-                    if task.file_path.is_dir() {
-                        if is_protected_root {
-                            tracing::warn!(
-                                task_id = %id,
-                                path = %task.file_path.display(),
-                                "Refusing to recursively delete protected download directory"
-                            );
-                        } else {
-                            let _ = std::fs::remove_dir_all(&task.file_path);
-                        }
-                    } else {
-                        let _ = std::fs::remove_file(&task.file_path);
-                    }
-                }
+                let fp = task.file_path.clone();
+                let sd = task.save_dir.clone();
+                let def_dl = self.default_downloads_dir.clone();
                 let partial = task.partial_path();
-                if partial != task.file_path && partial.exists() {
-                    let _ = std::fs::remove_file(partial);
-                }
+                let tid = id.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let is_protected_root = paths_eq_windows(&fp, &sd)
+                        || paths_eq_windows(&fp, &def_dl)
+                        || paths_eq_windows(&fp, &torrent_root);
+                    if fp.exists() {
+                        if fp.is_dir() {
+                            if is_protected_root {
+                                tracing::warn!(
+                                    task_id = %tid,
+                                    path = %fp.display(),
+                                    "Refusing to recursively delete protected download directory"
+                                );
+                            } else {
+                                let _ = std::fs::remove_dir_all(&fp);
+                            }
+                        } else {
+                            let _ = std::fs::remove_file(&fp);
+                        }
+                    }
+                    if partial != fp && partial.exists() {
+                        let _ = std::fs::remove_file(&partial);
+                    }
+                })
+                .await;
             }
             if matches!(
                 task.status,
@@ -1187,49 +1283,88 @@ impl DownloadManager {
             ) {
                 let _ = self.db.insert_history_from_task(&task);
             }
+            self.known_urls.write().await.remove(&task.url);
         }
 
-        self.queue.lock().await.remove(id);
+        // Global lock order: tasks -> segments -> queue.
         self.tasks.write().await.remove(id);
         self.segments.write().await.remove(id);
+        self.queue.lock().await.remove(id);
         self.db.delete_task(id)?;
         self.bump_version();
         self.events.publish(AppEvent::TaskRemoved(id.to_string()));
         Ok(())
     }
 
-    /// Removes all failed and cancelled tasks from the active list and database, cleans any
-    /// leftover `.mdm-partial` files, and clears failed/cancelled history records.
-    pub async fn clear_failed_and_cancelled(&self) -> Result<usize> {
-        let targets: Vec<(DownloadId, PathBuf)> = {
+    async fn clear_tasks_matching(
+        &self,
+        predicate: impl Fn(DownloadState) -> bool,
+        delete_partial_for: impl Fn(DownloadState) -> bool,
+    ) -> Result<Vec<DownloadId>> {
+        let targets: Vec<(DownloadId, String, Option<PathBuf>)> = {
             let tasks = self.tasks.read().await;
             tasks
                 .values()
-                .filter(|t| matches!(t.status, DownloadState::Failed | DownloadState::Cancelled))
-                .map(|t| (t.id.clone(), t.partial_path()))
+                .filter(|t| predicate(t.status))
+                .map(|t| {
+                    let partial = delete_partial_for(t.status).then(|| t.partial_path());
+                    (t.id.clone(), t.url.clone(), partial)
+                })
                 .collect()
         };
 
-        let mut removed_tasks = 0usize;
+        // Acquire in strict global lock order: tasks -> segments -> queue (prevents AB-BA deadlock).
         {
-            let mut q = self.queue.lock().await;
             let mut tasks = self.tasks.write().await;
             let mut segs = self.segments.write().await;
-            for (id, partial) in &targets {
-                q.remove(id);
+            let mut q = self.queue.lock().await;
+            for (id, _, _) in &targets {
                 tasks.remove(id);
                 segs.remove(id);
-                let _ = self.db.delete_task(id);
-                if partial.exists() {
-                    let _ = std::fs::remove_file(partial);
-                }
-                removed_tasks += 1;
+                q.remove(id);
             }
         }
 
+        {
+            let mut urls = self.known_urls.write().await;
+            for (_, url, _) in &targets {
+                urls.remove(url);
+            }
+        }
+
+        let db = self.db.clone();
+        let targets_for_io = targets.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for (id, _, partial_opt) in &targets_for_io {
+                if let Err(e) = db.delete_task(id) {
+                    tracing::warn!(task_id = %id, error = %e, "Failed to delete task from DB");
+                }
+                if let Some(partial) = partial_opt
+                    && partial.exists()
+                {
+                    let _ = std::fs::remove_file(partial);
+                }
+            }
+        })
+        .await;
+
+        let ids: Vec<DownloadId> = targets.into_iter().map(|(id, _, _)| id).collect();
+        Ok(ids)
+    }
+
+    /// Removes all failed and cancelled tasks from the active list and database, cleans any
+    /// leftover `.mdm-partial` files, and clears failed/cancelled history records.
+    pub async fn clear_failed_and_cancelled(&self) -> Result<usize> {
+        let ids = self
+            .clear_tasks_matching(
+                |s| matches!(s, DownloadState::Failed | DownloadState::Cancelled),
+                |_| true,
+            )
+            .await?;
         let removed_hist = self.db.clear_failed_and_cancelled_history()?;
+        let removed_tasks = ids.len();
         self.bump_version();
-        for (id, _) in targets {
+        for id in ids {
             self.events.publish(AppEvent::TaskRemoved(id));
         }
         Ok(removed_tasks.max(removed_hist))
@@ -1238,50 +1373,21 @@ impl DownloadManager {
     /// Clears all completed, failed, and cancelled tasks plus SQLite history,
     /// while preserving active, downloading, queued, pending, and paused downloads.
     pub async fn clear_finished_and_history(&self) -> Result<usize> {
-        let targets: Vec<(DownloadId, Option<PathBuf>)> = {
-            let tasks = self.tasks.read().await;
-            tasks
-                .values()
-                .filter(|t| {
+        let ids = self
+            .clear_tasks_matching(
+                |s| {
                     matches!(
-                        t.status,
+                        s,
                         DownloadState::Completed | DownloadState::Failed | DownloadState::Cancelled
                     )
-                })
-                .map(|t| {
-                    let partial =
-                        if matches!(t.status, DownloadState::Failed | DownloadState::Cancelled) {
-                            Some(t.partial_path())
-                        } else {
-                            None
-                        };
-                    (t.id.clone(), partial)
-                })
-                .collect()
-        };
-
-        let mut removed_tasks = 0usize;
-        {
-            let mut q = self.queue.lock().await;
-            let mut tasks = self.tasks.write().await;
-            let mut segs = self.segments.write().await;
-            for (id, partial_opt) in &targets {
-                q.remove(id);
-                tasks.remove(id);
-                segs.remove(id);
-                let _ = self.db.delete_task(id);
-                if let Some(partial) = partial_opt
-                    && partial.exists()
-                {
-                    let _ = std::fs::remove_file(partial);
-                }
-                removed_tasks += 1;
-            }
-        }
-
+                },
+                |s| matches!(s, DownloadState::Failed | DownloadState::Cancelled),
+            )
+            .await?;
+        let removed_tasks = ids.len();
         self.db.clear_history()?;
         self.bump_version();
-        for (id, _) in targets {
+        for id in ids {
             self.events.publish(AppEvent::TaskRemoved(id));
         }
         Ok(removed_tasks)
@@ -1364,7 +1470,7 @@ impl DownloadManager {
         auth_header: Option<String>,
     ) -> Result<(), StructuredError> {
         let settings = self.settings.read().await.clone();
-        let allow_local = self.is_local_allowed_in_tests().await;
+        let allow_local = self.is_local_allowed_in_tests();
         validate_url(&new_url, settings.advanced.ftp_enabled, allow_local)?;
 
         let mut tasks = self.tasks.write().await;
@@ -1391,7 +1497,15 @@ impl DownloadManager {
         task.error = None;
         if let EngineMetadata::Http(ref mut hm) = task.metadata {
             if let Some(c) = cookies.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                hm.cookies_protected = protect_secret(c).ok();
+                hm.cookies_protected = Some(protect_secret(c).map_err(|e| {
+                    StructuredError::new(
+                        ErrorCategory::AuthenticationFailure,
+                        "Failed to encrypt refreshed cookies.",
+                        e.to_string(),
+                        "Retry refreshing the download link.",
+                        false,
+                    )
+                })?);
             }
             if let Some(r) = referer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 hm.referer = Some(r.to_string());
@@ -1401,7 +1515,15 @@ impl DownloadManager {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                hm.auth_header_protected = protect_secret(a).ok();
+                hm.auth_header_protected = Some(protect_secret(a).map_err(|e| {
+                    StructuredError::new(
+                        ErrorCategory::AuthenticationFailure,
+                        "Failed to encrypt refreshed authorization header.",
+                        e.to_string(),
+                        "Retry refreshing the download link.",
+                        false,
+                    )
+                })?);
             }
         }
         task.updated_at = Utc::now();
@@ -1412,7 +1534,6 @@ impl DownloadManager {
         let _ = self
             .db
             .append_event(id, "url_refreshed", "Source URL updated by user");
-        self.bump_version();
         self.bump_version();
         self.events.publish(AppEvent::TaskUpdated(id.to_string()));
         Ok(())
@@ -1446,14 +1567,15 @@ impl DownloadManager {
                 if t.checksum_sha256.is_none() {
                     t.checksum_sha256 = Some(actual.clone());
                 }
-                t.checksum_verified = verified.or(Some(true));
+                // Leave `checksum_verified` as `None` when no expected checksum existed;
+                // only report `Some(true|false)` when verified against an expected hash.
+                t.checksum_verified = verified;
                 t.updated_at = Utc::now();
                 if let Err(err) = self.db.upsert_task(t) {
                     tracing::warn!(task_id = %id, "Failed to persist checksum verification: {err}");
                 }
             }
         }
-        self.bump_version();
         self.bump_version();
         self.events.publish(AppEvent::TaskUpdated(id.to_string()));
         Ok(actual)
@@ -1463,12 +1585,22 @@ impl DownloadManager {
         if rule.id.trim().is_empty() {
             rule.id = new_download_id();
         }
+        if rule.repeat == ScheduleRepeat::Weekly && rule.weekly_weekday.is_none() {
+            use chrono::Datelike;
+            let wd = rule
+                .start_date
+                .as_deref()
+                .and_then(|s| chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+                .map(|d| d.weekday())
+                .unwrap_or_else(|| chrono::Local::now().weekday());
+            rule.weekly_weekday = Some(wd.num_days_from_monday() as u8);
+        }
         rule.next_run_at = crate::scheduler::compute_next_run(&rule, chrono::Local::now());
         self.db.upsert_schedule(&rule)?;
         let schedules = self.db.list_schedules()?;
         *self.schedules.write().await = schedules;
         self.bump_version();
-        self.events.publish(AppEvent::QueueCompleted);
+        self.events.publish(AppEvent::SchedulesUpdated);
         Ok(())
     }
 
@@ -1477,38 +1609,49 @@ impl DownloadManager {
         let schedules = self.db.list_schedules()?;
         *self.schedules.write().await = schedules;
         self.bump_version();
-        self.events.publish(AppEvent::QueueCompleted);
+        self.events.publish(AppEvent::SchedulesUpdated);
         Ok(())
     }
 
     pub async fn move_completed_file(&self, id: &str, target_dir: &Path) -> Result<PathBuf> {
-        std::fs::create_dir_all(target_dir)?;
-        let mut tasks = self.tasks.write().await;
-        let task = tasks.get_mut(id).context("Task not found")?;
-        if !task.file_path.exists() {
-            anyhow::bail!("Source file no longer exists on disk");
-        }
-        let file_name = task
-            .file_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("download.bin");
-        let dest = resolve_safe_destination(
-            target_dir,
-            file_name,
-            mdm_models::DuplicatePolicy::AutoRename,
-        )
-        .map_err(|e| anyhow::anyhow!(e.message))?;
+        let src_path = {
+            let tasks = self.tasks.read().await;
+            let task = tasks.get(id).context("Task not found")?;
+            task.file_path.clone()
+        };
+        let target_dir_owned = target_dir.to_path_buf();
+        let dest = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+            std::fs::create_dir_all(&target_dir_owned)?;
+            if !src_path.exists() {
+                anyhow::bail!("Source file no longer exists on disk");
+            }
+            let file_name = src_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download.bin");
+            let dest = resolve_safe_destination(
+                &target_dir_owned,
+                file_name,
+                mdm_models::DuplicatePolicy::AutoRename,
+            )
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+            if std::fs::rename(&src_path, &dest).is_err() {
+                std::fs::copy(&src_path, &dest)?;
+                std::fs::remove_file(&src_path)?;
+            }
+            Ok(dest)
+        })
+        .await
+        .context("Move file task panicked")??;
 
-        if std::fs::rename(&task.file_path, &dest).is_err() {
-            std::fs::copy(&task.file_path, &dest)?;
-            std::fs::remove_file(&task.file_path)?;
+        let mut tasks = self.tasks.write().await;
+        if let Some(task) = tasks.get_mut(id) {
+            task.save_dir = target_dir.to_path_buf();
+            task.file_path = dest.clone();
+            task.file_missing = false;
+            task.updated_at = Utc::now();
+            self.db.upsert_task(task)?;
         }
-        task.save_dir = target_dir.to_path_buf();
-        task.file_path = dest.clone();
-        task.file_missing = false;
-        task.updated_at = Utc::now();
-        self.db.upsert_task(task)?;
         self.bump_version();
         self.events.publish(AppEvent::TaskUpdated(id.to_string()));
         Ok(dest)
@@ -1599,7 +1742,7 @@ impl DownloadManager {
         self.global_dl_limiter
             .set_limit(new_settings.network.global_download_limit_bps);
 
-        let allow_local = self.is_local_allowed_in_tests().await;
+        let allow_local = self.is_local_allowed_in_tests();
         self.http_engine
             .update_config(build_http_config(&new_settings, allow_local))
             .await;
@@ -1623,7 +1766,7 @@ impl DownloadManager {
         let start_win = new_settings.general.start_with_windows;
         *self.settings.write().await = new_settings;
         self.bump_version();
-        let _ = apply_windows_startup(start_win);
+        let _ = tokio::task::spawn_blocking(move || apply_windows_startup(start_win)).await;
         Ok(())
     }
 
@@ -1646,10 +1789,7 @@ impl DownloadManager {
                     && let Some(ref latest) = old.latest_version
                 {
                     info.latest_version = Some(latest.clone());
-                    info.update_available = info
-                        .version
-                        .as_deref()
-                        .is_some_and(|cur| cur != latest.as_str());
+                    info.refresh_lifecycle();
                 }
             }
         }
@@ -1668,7 +1808,8 @@ impl DownloadManager {
         }
 
         // Persist discovered paths if unset or if previous path no longer exists.
-        {
+        // Drop `settings` write lock BEFORE awaiting engine config updates.
+        let updated_configs = {
             let mut settings = self.settings.write().await;
             let mut changed = false;
             if check_remote {
@@ -1692,14 +1833,17 @@ impl DownloadManager {
                 }
             }
             if changed {
-                let _ = self.db.save_settings(&settings);
-                self.ytdlp_engine
-                    .update_config(build_ytdlp_config(&settings))
-                    .await;
-                self.aria2_engine
-                    .update_config(build_aria2_config(&settings))
-                    .await;
+                if let Err(e) = self.db.save_settings(&settings) {
+                    tracing::warn!(error = %e, "Failed to persist discovered engine paths");
+                }
+                Some((build_ytdlp_config(&settings), build_aria2_config(&settings)))
+            } else {
+                None
             }
+        };
+        if let Some((yt_cfg, a2_cfg)) = updated_configs {
+            self.ytdlp_engine.update_config(yt_cfg).await;
+            self.aria2_engine.update_config(a2_cfg).await;
         }
 
         *self.engines_info.write().await = infos.clone();
@@ -1778,29 +1922,57 @@ impl DownloadManager {
         kind: ManagedEngineKind,
         new_path: Option<PathBuf>,
     ) -> Result<()> {
-        let mut settings = self.settings.write().await;
-        let slot = match kind {
-            ManagedEngineKind::YtDlp => &mut settings.engines.ytdlp_path,
-            ManagedEngineKind::Aria2 => &mut settings.engines.aria2_path,
-            ManagedEngineKind::Ffmpeg => &mut settings.engines.ffmpeg_path,
-            ManagedEngineKind::Deno => &mut settings.engines.deno_path,
+        // Build updated engine config while locked, then drop lock before `.await`.
+        let (yt_cfg, a2_cfg) = {
+            let mut settings = self.settings.write().await;
+            let slot = match kind {
+                ManagedEngineKind::YtDlp => &mut settings.engines.ytdlp_path,
+                ManagedEngineKind::Aria2 => &mut settings.engines.aria2_path,
+                ManagedEngineKind::Ffmpeg => &mut settings.engines.ffmpeg_path,
+                ManagedEngineKind::Deno => &mut settings.engines.deno_path,
+            };
+            *slot = new_path;
+            self.db.save_settings(&settings)?;
+            match kind {
+                ManagedEngineKind::YtDlp | ManagedEngineKind::Ffmpeg | ManagedEngineKind::Deno => {
+                    (Some(build_ytdlp_config(&settings)), None)
+                }
+                ManagedEngineKind::Aria2 => (None, Some(build_aria2_config(&settings))),
+            }
         };
-        *slot = new_path;
-        self.db.save_settings(&settings)?;
-        match kind {
-            ManagedEngineKind::YtDlp | ManagedEngineKind::Ffmpeg | ManagedEngineKind::Deno => {
-                self.ytdlp_engine
-                    .update_config(build_ytdlp_config(&settings))
-                    .await;
-            }
-            ManagedEngineKind::Aria2 => {
-                self.aria2_engine
-                    .update_config(build_aria2_config(&settings))
-                    .await;
-            }
+        if let Some(cfg) = yt_cfg {
+            self.ytdlp_engine.update_config(cfg).await;
+        }
+        if let Some(cfg) = a2_cfg {
+            self.aria2_engine.update_config(cfg).await;
         }
         self.bump_version();
         Ok(())
+    }
+
+    fn register_component_cancel(&self, kind: ManagedEngineKind) -> CancellationToken {
+        let token = CancellationToken::new();
+        if let Ok(mut guard) = self.component_cancels.write() {
+            guard.insert(kind, token.clone());
+        }
+        token
+    }
+
+    fn clear_component_cancel(&self, kind: ManagedEngineKind) {
+        if let Ok(mut guard) = self.component_cancels.write() {
+            guard.remove(&kind);
+        }
+    }
+
+    /// Requests cancellation of an in-flight component install, update, or repair.
+    pub fn cancel_component_op(&self, kind: ManagedEngineKind) -> bool {
+        if let Ok(guard) = self.component_cancels.read()
+            && let Some(token) = guard.get(&kind)
+        {
+            token.cancel();
+            return true;
+        }
+        false
     }
 
     pub async fn install_or_update_component(
@@ -1810,14 +1982,33 @@ impl DownloadManager {
         self.ensure_component_idle(kind).await?;
         let op = ComponentOp::Installing;
         self.set_component_op_state(kind, Some((op, Some(0.0))));
+        let cancel_token = self.register_component_cancel(kind);
         let cb = self.make_component_progress_cb(kind, op);
 
-        let res =
-            components::install_or_update_component(kind, &self.managed_engines_dir, Some(cb))
-                .await;
+        let res = components::install_or_update_component(
+            kind,
+            &self.managed_engines_dir,
+            Some(cb),
+            Some(cancel_token.clone()),
+        )
+        .await;
+        self.clear_component_cancel(kind);
         self.set_component_op_state(kind, None);
 
-        let info = res?;
+        let info = match res {
+            Ok(info) => info,
+            Err(err) => {
+                if cancel_token.is_cancelled() {
+                    tracing::info!(component = %kind.as_str(), "Component install/update cancelled by user");
+                } else {
+                    tracing::error!(component = %kind.as_str(), error = %format!("{err:#}"), "Component install/update failed");
+                }
+                self.bump_version();
+                let snapshot = self.engines_info.read().await.clone();
+                self.events.publish(AppEvent::EngineHealthUpdated(snapshot));
+                return Err(err);
+            }
+        };
         self.apply_resolved_component_path(kind, info.path.clone())
             .await?;
         self.refresh_engines(false).await;
@@ -1828,12 +2019,33 @@ impl DownloadManager {
         self.ensure_component_idle(kind).await?;
         let op = ComponentOp::Repairing;
         self.set_component_op_state(kind, Some((op, Some(0.0))));
+        let cancel_token = self.register_component_cancel(kind);
         let cb = self.make_component_progress_cb(kind, op);
 
-        let res = components::repair_component(kind, &self.managed_engines_dir, Some(cb)).await;
+        let res = components::repair_component(
+            kind,
+            &self.managed_engines_dir,
+            Some(cb),
+            Some(cancel_token.clone()),
+        )
+        .await;
+        self.clear_component_cancel(kind);
         self.set_component_op_state(kind, None);
 
-        let info = res?;
+        let info = match res {
+            Ok(info) => info,
+            Err(err) => {
+                if cancel_token.is_cancelled() {
+                    tracing::info!(component = %kind.as_str(), "Component repair cancelled by user");
+                } else {
+                    tracing::error!(component = %kind.as_str(), error = %format!("{err:#}"), "Component repair failed");
+                }
+                self.bump_version();
+                let snapshot = self.engines_info.read().await.clone();
+                self.events.publish(AppEvent::EngineHealthUpdated(snapshot));
+                return Err(err);
+            }
+        };
         self.apply_resolved_component_path(kind, info.path.clone())
             .await?;
         self.refresh_engines(false).await;
@@ -1897,18 +2109,6 @@ impl DownloadManager {
         results
     }
 
-    pub async fn install_or_update_engine(&self, kind: ManagedEngineKind) -> Result<PathBuf> {
-        let info = self.install_or_update_component(kind).await?;
-        info.path
-            .ok_or_else(|| anyhow::anyhow!("{} installed without resolved path", kind.label()))
-    }
-
-    pub async fn rollback_engine(&self, kind: ManagedEngineKind) -> Result<PathBuf> {
-        let info = self.rollback_component(kind).await?;
-        info.path
-            .ok_or_else(|| anyhow::anyhow!("{} rolled back without resolved path", kind.label()))
-    }
-
     pub fn query_history(
         &self,
         search: &str,
@@ -1943,6 +2143,19 @@ impl DownloadManager {
 
     pub async fn restore_database(&self, src: &Path) -> Result<()> {
         self.pause_all().await;
+        // Wait briefly for in-flight downloads to settle before replacing DB contents.
+        for _ in 0..20 {
+            let any_active = self
+                .tasks
+                .read()
+                .await
+                .values()
+                .any(|t| t.status.is_active());
+            if !any_active {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         self.db.restore_from(src)?;
         let _ = self.db.recover_interrupted_tasks();
 
@@ -1951,29 +2164,36 @@ impl DownloadManager {
             .db
             .load_settings(self.default_downloads_dir.clone(), data_dir)?;
         let mut reloaded_tasks = self.db.list_all_tasks()?;
+        let mut seg_map = self.db.list_all_segments().unwrap_or_default();
+        let reloaded_schedules = self.db.list_schedules().unwrap_or_default();
+        let reloaded_queue = QueueManager::load(self.db.clone());
 
         let mut task_map = HashMap::new();
-        let mut seg_map = HashMap::new();
         let mut url_set = HashSet::new();
         for task in &mut reloaded_tasks {
             if task.status == DownloadState::Completed && !task.file_path.exists() {
                 task.file_missing = true;
             }
-            url_set.insert(task.url.clone());
-            let segs = self.db.list_segments(&task.id).unwrap_or_default();
-            if !segs.is_empty() {
-                seg_map.insert(task.id.clone(), segs);
+            if matches!(
+                task.status,
+                DownloadState::Completed | DownloadState::Failed | DownloadState::Cancelled
+            ) {
+                seg_map.remove(&task.id);
             }
+            url_set.insert(task.url.clone());
             task_map.insert(task.id.clone(), task.clone());
         }
 
+        // Preserve queue run states & items loaded from backup while syncing settings.
         *self.tasks.write().await = task_map;
         *self.segments.write().await = seg_map;
+        *self.queue.lock().await = reloaded_queue;
         *self.known_urls.write().await = url_set;
-        *self.queue.lock().await = QueueManager::load(self.db.clone());
+        *self.schedules.write().await = reloaded_schedules;
         self.update_settings(reloaded_settings).await?;
         self.refresh_engines(false).await;
-        self.events.publish(AppEvent::QueueCompleted);
+        self.bump_version();
+        self.events.publish(AppEvent::StateReloaded);
         Ok(())
     }
 
@@ -2007,8 +2227,13 @@ impl DownloadManager {
         if let Some(ref buf) = self.log_buffer {
             export_redacted_diagnostics(dest, buf, &integrity, &engine_summary)?;
         } else {
-            let empty = LogBuffer::new(&std::env::temp_dir().join("mdm-logs"))?;
-            export_redacted_diagnostics(dest, &empty, &integrity, &engine_summary)?;
+            let report = format!(
+                "=== Mask Download Manager Diagnostics ===\nExported: {}\nDB Integrity: {}\n\n=== Engines ===\n{}\n\n=== Recent Logs (Redacted) ===\n(No active log buffer)\n",
+                Utc::now().to_rfc3339(),
+                integrity,
+                engine_summary
+            );
+            std::fs::write(dest, report)?;
         }
         Ok(())
     }
@@ -2035,7 +2260,12 @@ impl DownloadManager {
         let next_ids = {
             let tasks = self.tasks.read().await;
             let q = self.queue.lock().await;
+            let timers = self.retry_timers.lock().await;
             q.pick_tasks_to_start(&tasks)
+                .into_iter()
+                // Do not bypass pending auto-retry backoff delays.
+                .filter(|id| !timers.contains_key(id))
+                .collect::<Vec<_>>()
         };
         for id in next_ids {
             let _ = self.start_task(&id).await;
@@ -2051,7 +2281,7 @@ impl DownloadManager {
             .unwrap_or_else(|| settings.general.default_download_dir.clone())
     }
 
-    async fn is_local_allowed_in_tests(&self) -> bool {
+    fn is_local_allowed_in_tests(&self) -> bool {
         self.allow_local_http_targets
     }
 
@@ -2191,6 +2421,12 @@ impl DownloadManager {
                     let Some(t) = tasks.get_mut(&task_id) else {
                         return;
                     };
+                    if matches!(
+                        t.status,
+                        DownloadState::Completed | DownloadState::Cancelled
+                    ) {
+                        return;
+                    }
                     t.status = DownloadState::Completed;
                     t.file_path = final_path.clone();
                     t.total_size = Some(total_size);
@@ -2277,6 +2513,8 @@ impl DownloadManager {
                     });
                 }
 
+                self.cancel_retry_timer(&task_id).await;
+                self.segments.write().await.remove(&task_id);
                 self.queue.lock().await.remove(&task_id);
                 let title = if is_torrent {
                     "Torrent Completed"
@@ -2297,6 +2535,12 @@ impl DownloadManager {
                     let Some(t) = tasks.get_mut(&task_id) else {
                         return;
                     };
+                    if matches!(
+                        t.status,
+                        DownloadState::Completed | DownloadState::Cancelled
+                    ) {
+                        return;
+                    }
                     if settings.downloads.auto_retry
                         && error.retryable
                         && t.retry_count < t.max_retries
@@ -2328,15 +2572,28 @@ impl DownloadManager {
 
                 if should_auto_retry {
                     let delay = self.settings.read().await.downloads.retry_delay_secs.max(1);
+                    self.bump_version();
+                    self.events.publish(AppEvent::TaskUpdated(task_id.clone()));
                     let id_clone = task_id.clone();
                     let weak_mgr = Arc::downgrade(self);
-                    tokio::spawn(async move {
+                    let handle = tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_secs(delay)).await;
                         if let Some(mgr) = weak_mgr.upgrade() {
+                            mgr.retry_timers.lock().await.remove(&id_clone);
                             let _ = mgr.start_queued_retry(&id_clone).await;
                         }
                     });
+                    if let Some(old) = self
+                        .retry_timers
+                        .lock()
+                        .await
+                        .insert(task_id.clone(), handle.abort_handle())
+                    {
+                        old.abort();
+                    }
                 } else {
+                    self.cancel_retry_timer(&task_id).await;
+                    self.segments.write().await.remove(&task_id);
                     let name = self
                         .tasks
                         .read()
@@ -2352,6 +2609,7 @@ impl DownloadManager {
                         format!("{name}: {}", error.message),
                         true,
                     );
+                    self.bump_version();
                     self.events.publish(AppEvent::TaskFailed {
                         task_id,
                         name,
@@ -2361,16 +2619,31 @@ impl DownloadManager {
                 }
             }
             EngineUpdate::Cancelled { task_id } => {
-                {
+                let changed = {
                     let mut tasks = self.tasks.write().await;
                     if let Some(t) = tasks.get_mut(&task_id) {
-                        t.status = DownloadState::Cancelled;
-                        t.speed_bps = 0;
-                        t.upload_speed_bps = 0;
-                        t.updated_at = Utc::now();
-                        let _ = self.db.upsert_task(t);
+                        if matches!(
+                            t.status,
+                            DownloadState::Completed | DownloadState::Cancelled
+                        ) {
+                            false
+                        } else {
+                            t.status = DownloadState::Cancelled;
+                            t.speed_bps = 0;
+                            t.upload_speed_bps = 0;
+                            t.updated_at = Utc::now();
+                            let _ = self.db.upsert_task(t);
+                            true
+                        }
+                    } else {
+                        false
                     }
+                };
+                if !changed {
+                    return;
                 }
+                self.cancel_retry_timer(&task_id).await;
+                self.segments.write().await.remove(&task_id);
                 self.queue.lock().await.remove(&task_id);
                 self.bump_version();
                 self.events.publish(AppEvent::TaskUpdated(task_id));
@@ -2513,11 +2786,10 @@ impl DownloadManager {
                     };
 
                     if trigger_exit {
+                        // Emit event and let the application host shut down gracefully;
+                        // library code must never call `std::process::exit(0)`.
                         mgr.events.publish(AppEvent::AutoExitCountdown(None));
                         mgr.events.publish(AppEvent::AutoExitRequested);
-                        mgr.shutdown().await;
-                        tokio::time::sleep(Duration::from_millis(350)).await;
-                        std::process::exit(0);
                     }
                 }
                 // 4. Evaluate scheduled download rules every 5 seconds.
@@ -2535,7 +2807,7 @@ impl DownloadManager {
         if list.is_empty() {
             return;
         }
-        let mut changed = false;
+        let mut modified_rules = Vec::new();
         let mut actions_to_run: Vec<(ScheduleAction, Option<QueueKind>, Option<DownloadId>)> =
             Vec::new();
 
@@ -2543,6 +2815,7 @@ impl DownloadManager {
             if !rule.enabled {
                 continue;
             }
+            let mut rule_changed = false;
             if let Some(until) = rule.active_until
                 && now_utc >= until
             {
@@ -2554,13 +2827,13 @@ impl DownloadManager {
                         rule.target_task_id.clone(),
                     ));
                 }
-                changed = true;
+                rule_changed = true;
             }
             if rule.next_run_at.is_none() {
                 let next = crate::scheduler::compute_next_run(rule, now_local);
                 if next != rule.next_run_at {
                     rule.next_run_at = next;
-                    changed = true;
+                    rule_changed = true;
                 }
             }
             if let Some(next_at) = rule.next_run_at
@@ -2578,16 +2851,21 @@ impl DownloadManager {
                         now_local + chrono::Duration::seconds(1),
                     );
                 }
-                changed = true;
+                rule_changed = true;
+            }
+            if rule_changed {
+                modified_rules.push(rule.clone());
             }
         }
-        if changed {
-            for rule in list.iter() {
-                let _ = self.db.upsert_schedule(rule);
+        drop(list);
+        if !modified_rules.is_empty() {
+            for rule in &modified_rules {
+                if let Err(e) = self.db.upsert_schedule(rule) {
+                    tracing::warn!(schedule_id = %rule.id, error = %e, "Failed to persist schedule update");
+                }
             }
             self.bump_version();
         }
-        drop(list);
 
         for (act, qk, tid) in actions_to_run {
             let kind = qk.unwrap_or(QueueKind::General);
@@ -2715,6 +2993,14 @@ fn build_aria2_config(settings: &AppSettings) -> Aria2Config {
     }
 }
 
+fn paths_eq_windows(a: &Path, b: &Path) -> bool {
+    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca.to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .eq_ignore_ascii_case(cb.to_string_lossy().trim_end_matches(['\\', '/']))
+}
+
 fn apply_windows_startup(enabled: bool) -> Result<()> {
     #[cfg(windows)]
     {
@@ -2723,8 +3009,8 @@ fn apply_windows_startup(enabled: bool) -> Result<()> {
 
         let exe = std::env::current_exe()?;
         let val = format!("\"{}\" --minimized", exe.display());
-        if enabled {
-            let _ = std::process::Command::new("reg")
+        let output = if enabled {
+            std::process::Command::new("reg")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "add",
@@ -2737,9 +3023,9 @@ fn apply_windows_startup(enabled: bool) -> Result<()> {
                     &val,
                     "/f",
                 ])
-                .output();
+                .output()?
         } else {
-            let _ = std::process::Command::new("reg")
+            std::process::Command::new("reg")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "delete",
@@ -2748,7 +3034,18 @@ fn apply_windows_startup(enabled: bool) -> Result<()> {
                     "MaskDownloadManager",
                     "/f",
                 ])
-                .output();
+                .output()?
+        };
+        if !output.status.success() {
+            // Deleting a missing startup entry is benign when disabling.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if enabled || !stderr.to_ascii_lowercase().contains("unable to find") {
+                tracing::warn!(status = %output.status, stderr = %stderr.trim(), "reg.exe startup update failed");
+                anyhow::bail!(
+                    "Failed to update Windows startup registry key: {}",
+                    stderr.trim()
+                );
+            }
         }
     }
     #[cfg(not(windows))]

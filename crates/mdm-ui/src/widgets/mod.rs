@@ -13,9 +13,9 @@ use mdm_models::{
 };
 
 use crate::components::{
-    UiCommand, animated_progress_bar, format_bytes, format_duration, format_speed,
-    icon_action_button, primary_icon_button, secondary_button, secondary_icon_button, section_card,
-    status_badge,
+    UiCommand, animated_progress_bar, danger_icon_button, format_bytes, format_duration,
+    format_speed, icon_action_button, primary_icon_button, secondary_button, secondary_icon_button,
+    section_card, status_badge,
 };
 use crate::icons::{Icon, IconName};
 use crate::theme::MdmPalette;
@@ -130,6 +130,52 @@ pub fn task_details_panel(
                     *close_requested = true;
                 }
             });
+        });
+        ui.add_space(6.0);
+
+        ui.horizontal_wrapped(|ui| {
+            if task.status.can_pause()
+                && secondary_icon_button(ui, palette, IconName::Pause, "Pause").clicked()
+            {
+                commands.push(UiCommand::PauseTask(task.id.clone()));
+            } else if task.status.can_resume()
+                && primary_icon_button(
+                    ui,
+                    palette,
+                    IconName::Play,
+                    if task.status == DownloadState::Paused {
+                        "Resume"
+                    } else {
+                        "Start"
+                    },
+                )
+                .clicked()
+            {
+                if task.status == DownloadState::Paused {
+                    commands.push(UiCommand::ResumeTask(task.id.clone()));
+                } else {
+                    commands.push(UiCommand::StartTask(task.id.clone()));
+                }
+            } else if task.status.can_retry()
+                && primary_icon_button(ui, palette, IconName::RefreshCw, "Retry").clicked()
+            {
+                commands.push(UiCommand::RetryTask(task.id.clone()));
+            }
+            if task.status.can_cancel()
+                && danger_icon_button(ui, palette, IconName::X, "Cancel")
+                    .on_hover_text("Cancel this download")
+                    .clicked()
+            {
+                commands.push(UiCommand::CancelTask(task.id.clone()));
+            }
+            if task.status == DownloadState::Completed {
+                if secondary_icon_button(ui, palette, IconName::File, "Open").clicked() {
+                    commands.push(UiCommand::OpenFile(task.id.clone()));
+                }
+                if secondary_icon_button(ui, palette, IconName::FolderOpen, "Folder").clicked() {
+                    commands.push(UiCommand::OpenFolder(task.id.clone()));
+                }
+            }
         });
         ui.add_space(6.0);
 
@@ -872,7 +918,7 @@ pub fn show_add_http_modal(
                         );
                         if url_resp.changed() {
                             let new_trimmed = state.url.trim().trim_matches('"').to_string();
-                            state.analyze_playlist = mdm_engines::ytdlp::is_explicit_playlist_url(&new_trimmed);
+                            state.analyze_playlist = mdm_core::is_explicit_playlist_url(&new_trimmed);
                             state.pending_analyze_url = new_trimmed;
                             state.url_last_edited_at = Some(Instant::now());
                         }
@@ -1194,7 +1240,7 @@ pub fn show_add_http_modal(
                                             for &preset in VideoQualityPreset::all_video_presets() {
                                                 if let Some(cap) = preset.height_cap()
                                                     && !available.is_empty()
-                                                    && !available.iter().any(|&h| h >= cap || (cap >= 720 && h <= cap))
+                                                    && !available.iter().any(|&h| h == cap || (cap >= 1080 && h >= cap))
                                                 {
                                                     continue;
                                                 }

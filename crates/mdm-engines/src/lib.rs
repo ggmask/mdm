@@ -2,10 +2,10 @@ pub mod aria2;
 pub mod bencode;
 pub mod components;
 pub mod http;
+pub mod process;
 pub mod security;
 pub mod throttle;
 pub mod traits;
-pub mod updater;
 pub mod ytdlp;
 
 pub use aria2::{Aria2Config, Aria2Engine};

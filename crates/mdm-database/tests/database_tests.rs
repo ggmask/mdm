@@ -247,6 +247,7 @@ fn backup_handles_apostrophe_path_invalid_restore_and_schedules_crud() {
         last_run_at: None,
         next_run_at: None,
         active_until: None,
+        weekly_weekday: None,
     };
     db.upsert_schedule(&rule).expect("upsert schedule");
     let list = db.list_schedules().expect("list schedules");
@@ -268,4 +269,61 @@ fn backup_handles_apostrophe_path_invalid_restore_and_schedules_crud() {
 
     db.delete_schedule("sched-1").expect("delete schedule");
     assert!(db.list_schedules().expect("list").is_empty());
+}
+
+#[test]
+fn unprotect_secret_rejects_plaintext_and_b64_downgrades() {
+    assert!(unprotect_secret("b64:v1:c2VjcmV0").is_err());
+    assert!(unprotect_secret("plaintext-password").is_err());
+    assert!(unprotect_secret("dpapi:v9:corrupt").is_err());
+    assert_eq!(unprotect_secret("").expect("empty"), "");
+}
+
+#[test]
+fn history_like_wildcards_are_escaped() {
+    let db = Database::open_in_memory().expect("mem db");
+    let mut t1 = make_sample_task("pct-1", DownloadState::Completed);
+    t1.name = "100% done.zip".into();
+    t1.completed_at = Some(Utc::now());
+    let mut t2 = make_sample_task("pct-2", DownloadState::Completed);
+    t2.name = "1000 done.zip".into();
+    t2.completed_at = Some(Utc::now());
+    db.batch_insert_history(&[t1, t2]).expect("batch insert");
+
+    // 2-char search uses escaped LIKE; `%` must match literal `%` only.
+    let (rows, total) = db.query_history("0%", None, 10, 0).expect("query");
+    assert_eq!(total, 1);
+    assert_eq!(rows[0].task_id, "pct-1");
+}
+
+#[test]
+fn corrupt_settings_json_returns_error_instead_of_overwriting() {
+    let tmp = tempdir().expect("tempdir");
+    let db_path = tmp.path().join("mdm.db");
+    let toml_path = tmp.path().join("config.toml");
+    let db = Database::open(&db_path, &toml_path).expect("open");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw");
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('app_settings', '{corrupt', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("corrupt row");
+    }
+
+    assert!(
+        db.load_settings(tmp.path().to_path_buf(), tmp.path().to_path_buf())
+            .is_err()
+    );
+    // Original corrupt row must still be preserved for recovery.
+    let conn = rusqlite::Connection::open(&db_path).expect("open raw");
+    let raw: String = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read raw");
+    assert_eq!(raw, "{corrupt");
 }

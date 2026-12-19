@@ -61,6 +61,7 @@ struct TrayBundle {
     open_id: MenuId,
     pause_all_id: MenuId,
     resume_all_id: MenuId,
+    cancel_all_id: MenuId,
     exit_id: MenuId,
 }
 
@@ -69,6 +70,7 @@ pub struct MdmApp {
     rt: Handle,
     snapshot: ManagerSnapshot,
     snapshot_in_flight: bool,
+    snapshot_dirty: bool,
     last_snapshot_req: Instant,
     async_tx: mpsc::UnboundedSender<AsyncResult>,
     async_rx: mpsc::UnboundedReceiver<AsyncResult>,
@@ -99,9 +101,79 @@ pub struct MdmApp {
     force_exit: bool,
     shutdown_started: bool,
     tray: Option<TrayBundle>,
-    cached_events: Arc<Mutex<(String, Vec<mdm_models::TaskEventRecord>)>>,
+    cached_events: Arc<Mutex<(String, u64, Vec<mdm_models::TaskEventRecord>)>>,
     last_palette_key: Option<(ThemeMode, AccentColor, bool, bool)>,
     cached_palette: Option<MdmPalette>,
+    speed_sampler: SpeedMeterSampler,
+}
+
+/// Averages incoming speed samples and commits a displayed reading once per second
+/// so the speedometer needle, status bar, and dashboard cards stay calm and readable.
+struct SpeedMeterSampler {
+    display_dl_bps: u64,
+    display_ul_bps: u64,
+    dl_sum: u128,
+    ul_sum: u128,
+    samples: u64,
+    last_commit: Instant,
+}
+
+impl SpeedMeterSampler {
+    fn new(now: Instant) -> Self {
+        Self {
+            display_dl_bps: 0,
+            display_ul_bps: 0,
+            dl_sum: 0,
+            ul_sum: 0,
+            samples: 0,
+            last_commit: now,
+        }
+    }
+
+    fn ingest(
+        &mut self,
+        raw_dl_bps: u64,
+        raw_ul_bps: u64,
+        active_count: usize,
+        now: Instant,
+    ) -> (u64, u64) {
+        if active_count == 0 {
+            self.display_dl_bps = 0;
+            self.display_ul_bps = 0;
+            self.dl_sum = 0;
+            self.ul_sum = 0;
+            self.samples = 0;
+            self.last_commit = now;
+            return (0, 0);
+        }
+
+        // Show the first non-zero reading right away instead of sitting at 0 for a full second.
+        if self.display_dl_bps == 0
+            && self.display_ul_bps == 0
+            && (raw_dl_bps > 0 || raw_ul_bps > 0)
+            && self.samples == 0
+        {
+            self.display_dl_bps = raw_dl_bps;
+            self.display_ul_bps = raw_ul_bps;
+            self.last_commit = now;
+            return (self.display_dl_bps, self.display_ul_bps);
+        }
+
+        self.dl_sum = self.dl_sum.saturating_add(u128::from(raw_dl_bps));
+        self.ul_sum = self.ul_sum.saturating_add(u128::from(raw_ul_bps));
+        self.samples = self.samples.saturating_add(1);
+
+        if now.duration_since(self.last_commit) >= Duration::from_secs(1) {
+            self.display_dl_bps = (self.dl_sum / u128::from(self.samples)) as u64;
+            self.display_ul_bps = (self.ul_sum / u128::from(self.samples)) as u64;
+            self.dl_sum = 0;
+            self.ul_sum = 0;
+            self.samples = 0;
+            self.last_commit = now;
+        }
+
+        (self.display_dl_bps, self.display_ul_bps)
+    }
 }
 
 impl MdmApp {
@@ -140,6 +212,7 @@ impl MdmApp {
             rt,
             snapshot: initial_snapshot,
             snapshot_in_flight: false,
+            snapshot_dirty: false,
             last_snapshot_req: Instant::now(),
             async_tx,
             async_rx,
@@ -167,17 +240,20 @@ impl MdmApp {
             force_exit: false,
             shutdown_started: false,
             tray,
-            cached_events: Arc::new(Mutex::new((String::new(), Vec::new()))),
+            cached_events: Arc::new(Mutex::new((String::new(), 0, Vec::new()))),
             last_palette_key: None,
             cached_palette: None,
+            speed_sampler: SpeedMeterSampler::new(Instant::now()),
         }
     }
 
     fn request_snapshot(&mut self) {
         if self.snapshot_in_flight {
+            self.snapshot_dirty = true;
             return;
         }
         self.snapshot_in_flight = true;
+        self.snapshot_dirty = false;
         self.last_snapshot_req = Instant::now();
         let mgr = self.manager.clone();
         let tx = self.async_tx.clone();
@@ -241,10 +317,16 @@ impl MdmApp {
                     });
                 }
                 Err(e) => {
+                    let msg = format!("{e:#}");
+                    let is_cancelled = msg.contains("cancelled by user");
                     let _ = tx.send(AsyncResult::Toast {
-                        title: format!("{} Install Failed", kind.label()),
-                        body: e.to_string(),
-                        is_error: true,
+                        title: if is_cancelled {
+                            format!("{} Cancelled", kind.label())
+                        } else {
+                            format!("{} Install Failed", kind.label())
+                        },
+                        body: msg,
+                        is_error: !is_cancelled,
                     });
                 }
             }
@@ -261,7 +343,7 @@ impl MdmApp {
             for (kind, res) in results {
                 match res {
                     Ok(_) => ok_count += 1,
-                    Err(e) => errs.push(format!("{}: {e}", kind.label())),
+                    Err(e) => errs.push(format!("{}: {e:#}", kind.label())),
                 }
             }
             if errs.is_empty() {
@@ -283,9 +365,20 @@ impl MdmApp {
     fn poll_background(&mut self, ctx: &egui::Context, now_time: f64) {
         while let Ok(res) = self.async_rx.try_recv() {
             match res {
-                AsyncResult::Snapshot(snap) => {
+                AsyncResult::Snapshot(mut snap) => {
+                    let (dl, ul) = self.speed_sampler.ingest(
+                        snap.stats.current_download_bps,
+                        snap.stats.current_upload_bps,
+                        snap.stats.active_count,
+                        Instant::now(),
+                    );
+                    snap.stats.current_download_bps = dl;
+                    snap.stats.current_upload_bps = ul;
                     self.snapshot = *snap;
                     self.snapshot_in_flight = false;
+                    if self.snapshot_dirty {
+                        self.request_snapshot();
+                    }
                 }
                 AsyncResult::VideoAnalyzed { request_id, result } => {
                     if request_id == self.add_http_modal.analyze_request_id {
@@ -324,6 +417,8 @@ impl MdmApp {
                     self.push_toast(now_time, title, body, is_error);
                 }
                 AsyncResult::SettingsSaved => {
+                    self.settings_state.dirty = false;
+                    self.settings_state.proxy_pass_input.clear();
                     self.request_snapshot();
                     self.push_toast(now_time, "Settings Saved", "Preferences persisted.", false);
                 }
@@ -340,7 +435,16 @@ impl MdmApp {
             }
         }
 
-        while let Ok(ev) = self.event_rx.try_recv() {
+        loop {
+            let ev = match self.event_rx.try_recv() {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                    self.request_snapshot();
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                | Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+            };
             match ev {
                 AppEvent::ClipboardUrlDetected(cand) => {
                     let clip_cfg = &self.snapshot.settings.clipboard;
@@ -512,7 +616,7 @@ impl MdmApp {
                     self.tray = None;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                AppEvent::QueueCompleted => {
+                AppEvent::QueueCompleted | AppEvent::SchedulesUpdated | AppEvent::StateReloaded => {
                     self.request_snapshot();
                 }
             }
@@ -520,6 +624,7 @@ impl MdmApp {
 
         self.toasts.retain(|t| t.expires_at > now_time);
 
+        let mut drop_tray = false;
         if let Some(ref tray) = self.tray {
             while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
                 if let TrayIconEvent::Click {
@@ -545,11 +650,28 @@ impl MdmApp {
                     self.rt.spawn(async move {
                         mgr.resume_all().await;
                     });
+                } else if ev.id == tray.cancel_all_id {
+                    let mgr = self.manager.clone();
+                    let tx = self.async_tx.clone();
+                    self.rt.spawn(async move {
+                        let count = mgr.cancel_all_active().await;
+                        if count > 0 {
+                            let _ = tx.send(AsyncResult::Toast {
+                                title: "Cancelled Active Downloads".into(),
+                                body: format!("Cancelled {count} active/queued download(s)."),
+                                is_error: false,
+                            });
+                        }
+                    });
                 } else if ev.id == tray.exit_id {
                     self.force_exit = true;
+                    drop_tray = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+        }
+        if drop_tray {
+            self.tray = None;
         }
     }
 
@@ -741,6 +863,48 @@ impl MdmApp {
                         mgr.resume_all().await;
                     });
                 }
+                UiCommand::CancelAllActive => {
+                    self.rt.spawn(async move {
+                        let count = mgr.cancel_all_active().await;
+                        let _ = tx.send(AsyncResult::Toast {
+                            title: "Cancelled Active Downloads".into(),
+                            body: if count == 0 {
+                                "No active or queued downloads to cancel.".into()
+                            } else {
+                                format!("Cancelled {count} active/queued download(s).")
+                            },
+                            is_error: false,
+                        });
+                    });
+                }
+                UiCommand::CancelAllActiveForEngine(engine) => {
+                    self.rt.spawn(async move {
+                        let count = mgr.cancel_all_active_for_engine(engine).await;
+                        let _ = tx.send(AsyncResult::Toast {
+                            title: format!("Cancelled {} Downloads", engine.label()),
+                            body: if count == 0 {
+                                "No active or queued downloads to cancel.".into()
+                            } else {
+                                format!("Cancelled {count} active/queued download(s).")
+                            },
+                            is_error: false,
+                        });
+                    });
+                }
+                UiCommand::CancelQueueActive(queue_kind) => {
+                    self.rt.spawn(async move {
+                        let count = mgr.cancel_all_active_in_queue(queue_kind).await;
+                        let _ = tx.send(AsyncResult::Toast {
+                            title: format!("Cancelled {} Queue", queue_kind.label()),
+                            body: if count == 0 {
+                                "No active or queued items to cancel.".into()
+                            } else {
+                                format!("Cancelled {count} active/queued item(s).")
+                            },
+                            is_error: false,
+                        });
+                    });
+                }
                 UiCommand::ClearFailedAndCancelled => {
                     self.rt.spawn(async move {
                         match mgr.clear_failed_and_cancelled().await {
@@ -799,7 +963,7 @@ impl MdmApp {
                     if let Some(u) = url_opt {
                         let clean = u.trim().trim_matches('"').to_string();
                         self.add_http_modal.analyze_playlist =
-                            mdm_engines::ytdlp::is_explicit_playlist_url(&clean);
+                            mdm_core::is_explicit_playlist_url(&clean);
                         self.add_http_modal.url = clean.clone();
                         self.add_http_modal.last_analyzed_url.clear();
                         self.add_http_modal.analysis = None;
@@ -840,7 +1004,7 @@ impl MdmApp {
                     if let Some(u) = url_opt {
                         let clean = u.trim().trim_matches('"').to_string();
                         self.add_http_modal.analyze_playlist =
-                            mdm_engines::ytdlp::is_explicit_playlist_url(&clean);
+                            mdm_core::is_explicit_playlist_url(&clean);
                         self.add_http_modal.url = clean;
                         self.add_http_modal.last_analyzed_url.clear();
                         self.add_http_modal.analysis = None;
@@ -957,18 +1121,34 @@ impl eframe::App for MdmApp {
             }
         }
 
-        // Keyboard shortcuts.
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
+        // Keyboard shortcuts (ignore while a text field has focus; Escape closes modals first).
+        let typing = ctx.egui_wants_keyboard_input();
+        if !typing && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
             self.execute_commands(&ctx, vec![UiCommand::OpenAddHttpModal(None)]);
         }
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::P)) {
+        if !typing && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::P)) {
             self.execute_commands(&ctx, vec![UiCommand::PauseAll]);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.selected_task_id = None;
+            if self.confirm_exit_open {
+                self.confirm_exit_open = false;
+            } else if self.duplicate_prompt.is_some() {
+                self.duplicate_prompt = None;
+            } else if self.clipboard_candidate.is_some() {
+                self.clipboard_candidate = None;
+            } else if self.refresh_url_modal.open {
+                self.refresh_url_modal.open = false;
+            } else if self.add_http_modal.open {
+                self.add_http_modal.open = false;
+            } else if !typing {
+                self.selected_task_id = None;
+            }
         }
 
-        let os_dark = ctx.style_of(egui::Theme::Dark).visuals.dark_mode;
+        let os_dark = ctx
+            .system_theme()
+            .map(|t| t == egui::Theme::Dark)
+            .unwrap_or(true);
         let app_cfg = &self.snapshot.settings.appearance;
         let palette_key = (app_cfg.theme, app_cfg.accent, os_dark, app_cfg.compact_mode);
         if self.last_palette_key != Some(palette_key) || self.cached_palette.is_none() {
@@ -977,10 +1157,7 @@ impl eframe::App for MdmApp {
             self.cached_palette = Some(pal);
             self.last_palette_key = Some(palette_key);
         }
-        let palette = self
-            .cached_palette
-            .clone()
-            .expect("cached palette initialized");
+        let palette = self.cached_palette.expect("cached palette initialized");
 
         let mut commands = Vec::new();
 
@@ -1319,11 +1496,12 @@ impl eframe::App for MdmApp {
                 .unwrap_or_default();
             let events = {
                 let mut cache = self.cached_events.lock().expect("events cache lock");
-                if cache.0 != sel_id {
+                if cache.0 != sel_id || cache.1 != self.snapshot.state_version {
                     cache.0 = sel_id.clone();
-                    cache.1 = self.manager.list_task_events(&sel_id);
+                    cache.1 = self.snapshot.state_version;
+                    cache.2 = self.manager.list_task_events(&sel_id);
                 }
-                cache.1.clone()
+                cache.2.clone()
             };
             let mut close_req = false;
             egui::Panel::right("mdm_details_panel")
@@ -1530,7 +1708,13 @@ impl eframe::App for MdmApp {
                     }
                 }
                 NavPage::Settings => {
-                    let logs = self.manager.recent_logs();
+                    let logs = if self.settings_state.section
+                        == crate::pages::settings_page::SettingsSection::Advanced
+                    {
+                        self.manager.recent_logs()
+                    } else {
+                        Vec::new()
+                    };
                     match render_settings_page(
                         ui,
                         &palette,
@@ -1592,14 +1776,29 @@ impl eframe::App for MdmApp {
                                         });
                                     }
                                     Err(e) => {
+                                        let msg = e.to_string();
+                                        let is_cancelled = msg.contains("cancelled by user");
                                         let _ = tx.send(AsyncResult::Toast {
-                                            title: format!("{} Repair Failed", kind.label()),
-                                            body: e.to_string(),
-                                            is_error: true,
+                                            title: if is_cancelled {
+                                                format!("{} Repair Cancelled", kind.label())
+                                            } else {
+                                                format!("{} Repair Failed", kind.label())
+                                            },
+                                            body: msg,
+                                            is_error: !is_cancelled,
                                         });
                                     }
                                 }
                             });
+                        }
+                        SettingsPageAction::CancelComponentOp(kind) => {
+                            if self.manager.cancel_component_op(kind) {
+                                let _ = self.async_tx.send(AsyncResult::Toast {
+                                    title: format!("Cancelling {}", kind.label()),
+                                    body: "Stopping component operation...".into(),
+                                    is_error: false,
+                                });
+                            }
                         }
                         SettingsPageAction::RollbackComponent(kind) => {
                             let mgr = self.manager.clone();
@@ -1984,6 +2183,7 @@ impl eframe::App for MdmApp {
                     ui.horizontal(|ui| {
                         if ui.button("Pause & Exit").clicked() {
                             self.force_exit = true;
+                            self.tray = None;
                             self.confirm_exit_open = false;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -2004,14 +2204,22 @@ fn create_system_tray() -> anyhow::Result<TrayBundle> {
     let open_item = MenuItem::new("Open Mask Download Manager", true, None);
     let pause_item = MenuItem::new("Pause All", true, None);
     let resume_item = MenuItem::new("Resume All", true, None);
+    let cancel_item = MenuItem::new("Cancel All Active", true, None);
     let exit_item = MenuItem::new("Exit", true, None);
 
     let open_id = open_item.id().clone();
     let pause_all_id = pause_item.id().clone();
     let resume_all_id = resume_item.id().clone();
+    let cancel_all_id = cancel_item.id().clone();
     let exit_id = exit_item.id().clone();
 
-    menu.append_items(&[&open_item, &pause_item, &resume_item, &exit_item])?;
+    menu.append_items(&[
+        &open_item,
+        &pause_item,
+        &resume_item,
+        &cancel_item,
+        &exit_item,
+    ])?;
 
     let icon = build_tray_icon()?;
     let tray = TrayIconBuilder::new()
@@ -2025,6 +2233,7 @@ fn create_system_tray() -> anyhow::Result<TrayBundle> {
         open_id,
         pause_all_id,
         resume_all_id,
+        cancel_all_id,
         exit_id,
     })
 }
@@ -2033,4 +2242,40 @@ fn build_tray_icon() -> anyhow::Result<tray_icon::Icon> {
     let size = 32_u32;
     let rgba = crate::branding::render_brand_icon_rgba(size);
     Ok(tray_icon::Icon::from_rgba(rgba, size, size)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_meter_sampler_commits_once_per_second_and_resets_when_idle() {
+        let t0 = Instant::now();
+        let mut s = SpeedMeterSampler::new(t0);
+
+        // First active sample displays immediately.
+        assert_eq!(s.ingest(1_000, 100, 1, t0), (1_000, 100));
+
+        // Sub-second samples are averaged and held until 1 second elapses.
+        assert_eq!(
+            s.ingest(2_000, 200, 1, t0 + Duration::from_millis(200)),
+            (1_000, 100)
+        );
+        assert_eq!(
+            s.ingest(4_000, 400, 1, t0 + Duration::from_millis(600)),
+            (1_000, 100)
+        );
+
+        // At 1s, commits average of (2000, 4000, 6000) = 4000 and (200, 400, 600) = 400.
+        assert_eq!(
+            s.ingest(6_000, 600, 1, t0 + Duration::from_millis(1000)),
+            (4_000, 400)
+        );
+
+        // Idle snaps immediately to zero.
+        assert_eq!(
+            s.ingest(5_000, 500, 0, t0 + Duration::from_millis(1200)),
+            (0, 0)
+        );
+    }
 }

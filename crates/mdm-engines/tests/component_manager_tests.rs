@@ -325,7 +325,7 @@ async fn ffmpeg_full_lifecycle_install_update_rollback_repair_uninstall() {
     // 1. Fail-closed test: missing checksum must abort!
     *server.sums_text.write().await = None;
     let fail_no_sum =
-        install_or_update_component_with_base(spec, &engines_dir, Some(&base), true, None)
+        install_or_update_component_with_base(spec, &engines_dir, Some(&base), true, None, None)
             .await
             .expect_err("missing checksum must fail closed");
     assert!(
@@ -339,7 +339,7 @@ async fn ffmpeg_full_lifecycle_install_update_rollback_repair_uninstall() {
         "0".repeat(64)
     ));
     let fail_bad_sum =
-        install_or_update_component_with_base(spec, &engines_dir, Some(&base), true, None)
+        install_or_update_component_with_base(spec, &engines_dir, Some(&base), true, None, None)
             .await
             .expect_err("bad checksum must fail closed");
     assert!(
@@ -350,9 +350,10 @@ async fn ffmpeg_full_lifecycle_install_update_rollback_repair_uninstall() {
 
     // 3. Install v7.0 with valid checksum
     *server.sums_text.write().await = Some(format!("{sha70}  ffmpeg-7.0-essentials_build.zip"));
-    let info70 = install_or_update_component_with_base(spec, &engines_dir, Some(&base), true, None)
-        .await
-        .expect("install 7.0");
+    let info70 =
+        install_or_update_component_with_base(spec, &engines_dir, Some(&base), true, None, None)
+            .await
+            .expect("install 7.0");
     assert!(info70.installed);
     assert!(info70.healthy);
     assert!(info70.secondary_binaries_ok);
@@ -366,9 +367,10 @@ async fn ffmpeg_full_lifecycle_install_update_rollback_repair_uninstall() {
     *server.asset_bytes.write().await = zip71;
     *server.sums_text.write().await = Some(format!("{sha71}  ffmpeg-7.1-essentials_build.zip"));
 
-    let info71 = install_or_update_component_with_base(spec, &engines_dir, Some(&base), true, None)
-        .await
-        .expect("update 7.1");
+    let info71 =
+        install_or_update_component_with_base(spec, &engines_dir, Some(&base), true, None, None)
+            .await
+            .expect("update 7.1");
     assert_eq!(info71.version.as_deref(), Some("7.1"));
     assert_eq!(info71.previous_version.as_deref(), Some("7.0"));
 
@@ -388,7 +390,7 @@ async fn ffmpeg_full_lifecycle_install_update_rollback_repair_uninstall() {
     assert!(!broken.secondary_binaries_ok);
     assert_eq!(broken.lifecycle, ComponentLifecycleState::Corrupted);
 
-    let repaired = repair_component_with_base(spec, &engines_dir, Some(&base), true, None)
+    let repaired = repair_component_with_base(spec, &engines_dir, Some(&base), true, None, None)
         .await
         .expect("repair");
     assert!(repaired.healthy);
@@ -458,5 +460,25 @@ fn ffmpeg_version_parser_handles_release_and_git_builds() {
         )
         .as_deref(),
         Some("N-129398")
+    );
+}
+
+#[test]
+fn sha256_manifest_parser_supports_powershell_get_filehash_format() {
+    let manifest = "\
+Algorithm : SHA256
+Hash      : EFDEB5D780FABA02B4AF2DDDAAAE6B360C188F97F0E43774DF56E0240B7AEADE
+Path      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip
+";
+    assert_eq!(
+        mdm_engines::components::verify::parse_sha256_manifest(
+            manifest,
+            "deno-x86_64-pc-windows-msvc.zip",
+        )
+        .as_deref(),
+        Some("efdeb5d780faba02b4af2dddaaae6b360c188f97f0e43774df56e0240b7aeade")
+    );
+    assert!(
+        mdm_engines::components::verify::parse_sha256_manifest(manifest, "other.zip").is_none()
     );
 }

@@ -30,3 +30,6 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release -p mdm-app

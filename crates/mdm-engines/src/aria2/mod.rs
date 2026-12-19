@@ -12,15 +12,12 @@ use mdm_models::{
 };
 use reqwest::Client;
 use serde_json::{Value, json};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::bencode::{parse_magnet_preview, parse_torrent_file};
 use crate::traits::{DownloadEngine, EngineCapabilities, EngineUpdate, EngineUpdateTx};
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Debug, Clone)]
 pub struct Aria2Config {
@@ -153,62 +150,70 @@ impl Aria2Engine {
         let port = find_available_port(cfg.rpc_port);
         daemon.port = port;
 
-        let mut cmd = Command::new(&bin);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut cmd = crate::process::silent_command(&bin);
 
-        // Security: bind strictly to localhost with random secret token (PRD Section 19.2).
-        cmd.arg("--enable-rpc=true")
-            .arg("--rpc-listen-all=false")
-            .arg(format!("--rpc-listen-port={port}"))
-            .arg(format!("--rpc-secret={}", daemon.rpc_secret))
-            .arg(format!("--enable-dht={}", cfg.enable_dht))
-            .arg(format!("--enable-peer-exchange={}", cfg.enable_pex))
-            .arg(format!("--bt-max-peers={}", cfg.max_peers))
-            .arg(format!(
-                "--max-overall-download-limit={}",
-                cfg.global_download_limit_bps.unwrap_or(0)
-            ))
-            .arg(format!(
-                "--max-overall-upload-limit={}",
-                cfg.global_upload_limit_bps.unwrap_or(0)
-            ))
-            .arg("--continue=true")
-            .arg("--bt-save-metadata=true")
-            .arg("--bt-load-saved-metadata=true")
-            .arg("--bt-remove-unselected-file=true")
-            .arg("--rpc-save-upload-metadata=true")
-            .arg("--quiet=true")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
+        // Security: bind strictly to localhost and supply RPC/proxy secrets over stdin
+        // (`--conf-path=-`) so no secrets appear in the process command line.
+        let mut conf = format!(
+            "enable-rpc=true\n\
+rpc-listen-all=false\n\
+rpc-listen-port={port}\n\
+rpc-secret={}\n\
+enable-dht={}\n\
+enable-peer-exchange={}\n\
+bt-max-peers={}\n\
+max-overall-download-limit={}\n\
+max-overall-upload-limit={}\n\
+continue=true\n\
+bt-save-metadata=true\n\
+bt-load-saved-metadata=true\n\
+bt-remove-unselected-file=true\n\
+rpc-save-upload-metadata=true\n\
+quiet=true\n",
+            daemon.rpc_secret,
+            cfg.enable_dht,
+            cfg.enable_pex,
+            cfg.max_peers,
+            cfg.global_download_limit_bps.unwrap_or(0),
+            cfg.global_upload_limit_bps.unwrap_or(0),
+        );
         if let Some(ref proxy) = cfg.proxy_url
             && !proxy.trim().is_empty()
         {
-            cmd.arg(format!("--all-proxy={}", proxy.trim()));
+            conf.push_str(&format!("all-proxy={}\n", proxy.trim()));
             if let Some(ref user) = cfg.proxy_username
                 && !user.is_empty()
             {
-                cmd.arg(format!("--all-proxy-user={user}"));
+                conf.push_str(&format!("all-proxy-user={user}\n"));
             }
             if let Some(ref pass) = cfg.proxy_password
                 && !pass.is_empty()
             {
-                cmd.arg(format!("--all-proxy-passwd={pass}"));
+                conf.push_str(&format!("all-proxy-passwd={pass}\n"));
             }
         }
 
-        let child = cmd.spawn().map_err(|e| {
+        cmd.arg("--conf-path=-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let mut child = cmd.spawn().map_err(|e| {
             StructuredError::engine_unavailable(
                 "aria2c",
                 format!("Failed to start aria2c RPC daemon: {e}"),
             )
         })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(conf.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
         daemon.child = Some(child);
         drop(daemon);
 
-        // Wait briefly for RPC endpoint readiness.
-        for _ in 0..20 {
+        // Wait up to 6s for RPC endpoint readiness (accounts for Windows Defender cold scans).
+        for _ in 0..60 {
             if self.rpc_call("aria2.getVersion", vec![]).await.is_ok() {
                 return Ok(());
             }
@@ -317,9 +322,30 @@ impl Aria2Engine {
                     format!("Torrent URL returned HTTP {}", resp.status()),
                 ));
             }
+            const MAX_TORRENT_BYTES: u64 = 20 * 1024 * 1024;
+            if let Some(len) = resp.content_length()
+                && len > MAX_TORRENT_BYTES
+            {
+                return Err(StructuredError::new(
+                    ErrorCategory::InvalidTorrent,
+                    "Torrent file exceeds maximum allowed size (20 MiB).",
+                    format!("Content-Length: {len}"),
+                    "Verify the URL points to a .torrent metadata file.",
+                    false,
+                ));
+            }
             let bytes = resp.bytes().await.map_err(|e| {
                 StructuredError::network_unavailable(format!("Failed reading torrent bytes: {e}"))
             })?;
+            if bytes.len() as u64 > MAX_TORRENT_BYTES {
+                return Err(StructuredError::new(
+                    ErrorCategory::InvalidTorrent,
+                    "Torrent file exceeds maximum allowed size (20 MiB).",
+                    format!("Downloaded {} bytes", bytes.len()),
+                    "Verify the URL points to a .torrent metadata file.",
+                    false,
+                ));
+            }
             return parse_torrent_file(&bytes, trimmed).map_err(|e| {
                 StructuredError::new(
                     ErrorCategory::InvalidTorrent,
@@ -551,7 +577,9 @@ impl Aria2Engine {
         }));
         {
             let mut map = self.active.lock().await;
-            map.insert(task.id.clone(), active_entry.clone());
+            if let Some(prev) = map.insert(task.id.clone(), active_entry.clone()) {
+                prev.lock().await.cancel_token.cancel();
+            }
         }
 
         let engine_http = self.http.clone();
@@ -606,6 +634,8 @@ impl Aria2Engine {
             });
         }
 
+        // Validate URI scheme & SSRF safety before forwarding to aria2 daemon.
+        crate::security::validate_url(&task.url, false, false)?;
         let res = self
             .rpc_call("aria2.addUri", vec![json!([task.url]), options])
             .await?;
@@ -706,6 +736,8 @@ async fn poll_aria2_loop(
     let mut last_total: u64 = 0;
     let mut last_completed: u64 = 0;
     let mut last_torrent_name: Option<String> = None;
+    let mut consecutive_rpc_errors: u32 = 0;
+    let mut completed_emitted = false;
 
     loop {
         tokio::select! {
@@ -762,20 +794,64 @@ async fn poll_aria2_loop(
             "params": [format!("token:{secret}"), gid],
         });
 
-        let Ok(resp) = http
+        let resp = match http
             .post(format!("http://127.0.0.1:{port}/jsonrpc"))
             .json(&body)
             .send()
             .await
-        else {
-            continue;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                consecutive_rpc_errors += 1;
+                if consecutive_rpc_errors >= 12 {
+                    let _ = tx.send(EngineUpdate::Failed {
+                        task_id: task_id.clone(),
+                        error: StructuredError::engine_unavailable(
+                            "aria2c",
+                            format!("Lost connection to aria2c daemon: {e}"),
+                        ),
+                    });
+                    break;
+                }
+                continue;
+            }
         };
         let Ok(val) = resp.json::<Value>().await else {
+            consecutive_rpc_errors += 1;
+            if consecutive_rpc_errors >= 12 {
+                let _ = tx.send(EngineUpdate::Failed {
+                    task_id: task_id.clone(),
+                    error: StructuredError::engine_unavailable(
+                        "aria2c",
+                        "aria2c returned invalid JSON-RPC responses repeatedly.",
+                    ),
+                });
+                break;
+            }
             continue;
         };
+        if let Some(err) = val.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("aria2 RPC error");
+            let _ = tx.send(EngineUpdate::Failed {
+                task_id: task_id.clone(),
+                error: StructuredError::new(
+                    ErrorCategory::InvalidTorrent,
+                    format!("Torrent engine error: {msg}"),
+                    "aria2.tellStatus returned an error".to_string(),
+                    "Restart the torrent task or check aria2 daemon health.",
+                    true,
+                ),
+            });
+            break;
+        }
         let Some(res) = val.get("result") else {
+            consecutive_rpc_errors += 1;
             continue;
         };
+        consecutive_rpc_errors = 0;
 
         // Magnet metadata downloads spawn a child GID in `followedBy`.
         if let Some(followed) = res
@@ -823,6 +899,17 @@ async fn poll_aria2_loop(
         last_total = total;
         last_completed = completed;
 
+        let prev_meta_snapshot = (
+            meta.info_hash.clone(),
+            meta.peers,
+            meta.seeds,
+            meta.is_seeding,
+            meta.files.len(),
+            meta.files
+                .iter()
+                .map(|f| (f.completed_bytes, f.selected))
+                .collect::<Vec<_>>(),
+        );
         if let Some(hash) = res.get("infoHash").and_then(|v| v.as_str()) {
             meta.info_hash = Some(hash.to_string());
         }
@@ -875,12 +962,28 @@ async fn poll_aria2_loop(
                 .collect();
         }
 
-        let _ = tx.send(EngineUpdate::MetadataUpdated {
-            task_id: task_id.clone(),
-            name: torrent_name.clone(),
-            file_path: torrent_name.as_ref().map(|n| save_dir.join(n)),
-            metadata: Box::new(EngineMetadata::Torrent(meta.clone())),
-        });
+        let meta_changed = prev_meta_snapshot.0 != meta.info_hash
+            || prev_meta_snapshot.1 != meta.peers
+            || prev_meta_snapshot.2 != meta.seeds
+            || prev_meta_snapshot.3 != meta.is_seeding
+            || prev_meta_snapshot.4 != meta.files.len()
+            || prev_meta_snapshot.5
+                != meta
+                    .files
+                    .iter()
+                    .map(|f| (f.completed_bytes, f.selected))
+                    .collect::<Vec<_>>();
+        if meta_changed || torrent_name.is_some() {
+            let safe_path = torrent_name
+                .as_ref()
+                .map(|n| save_dir.join(crate::security::sanitize_filename(n)));
+            let _ = tx.send(EngineUpdate::MetadataUpdated {
+                task_id: task_id.clone(),
+                name: torrent_name.clone(),
+                file_path: safe_path,
+                metadata: Box::new(EngineMetadata::Torrent(meta.clone())),
+            });
+        }
 
         let eta = if dl_speed > 0 && total > completed {
             Some((total - completed) / dl_speed)
@@ -901,20 +1004,25 @@ async fn poll_aria2_loop(
 
         match status {
             "complete" => {
-                meta.is_seeding = false;
-                let final_path = resolve_torrent_final_path(
-                    &save_dir,
-                    torrent_name.as_deref().or(last_torrent_name.as_deref()),
-                    &meta.files,
-                    &task_id,
-                );
-                let _ = tx.send(EngineUpdate::Completed {
-                    task_id: task_id.clone(),
-                    final_path,
-                    total_size: total.max(completed),
-                    checksum_verified: None,
-                });
-                break;
+                if !completed_emitted {
+                    completed_emitted = true;
+                    let final_path = resolve_torrent_final_path(
+                        &save_dir,
+                        torrent_name.as_deref().or(last_torrent_name.as_deref()),
+                        &meta.files,
+                        &task_id,
+                    );
+                    let _ = tx.send(EngineUpdate::Completed {
+                        task_id: task_id.clone(),
+                        final_path,
+                        total_size: total.max(completed),
+                        checksum_verified: None,
+                    });
+                }
+                // Keep polling while actively seeding so upload ratio & Stop Seeding work.
+                if !meta.is_seeding || !meta.seeding_enabled {
+                    break;
+                }
             }
             "error" => {
                 let err_msg = res

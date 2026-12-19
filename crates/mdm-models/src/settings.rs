@@ -326,18 +326,74 @@ impl AppSettings {
         let mut copy = self.clone();
         copy.network.proxy_password_protected = None;
         copy.network.proxy_username.clear();
+        copy.network.proxy_url = redact_proxy_url_userinfo(&copy.network.proxy_url);
+        copy.video.extra_ytdlp_args = redact_ytdlp_args(&copy.video.extra_ytdlp_args);
         copy
     }
 }
 
+fn redact_proxy_url_userinfo(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://")
+        && let Some((_, after_at)) = rest.rsplit_once('@')
+    {
+        return format!("{scheme}://REDACTED@{after_at}");
+    }
+    trimmed.to_string()
+}
+
+fn redact_ytdlp_args(raw: &str) -> String {
+    let sensitive_flags = [
+        "--password",
+        "-p",
+        "--username",
+        "-u",
+        "--video-password",
+        "--ap-password",
+        "--ap-username",
+        "--cookies",
+        "--cookies-from-browser",
+        "--add-header",
+        "--proxy",
+        "--netrc-cmd",
+    ];
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for tok in raw.split_whitespace() {
+        if skip_next {
+            out.push("[REDACTED]".to_string());
+            skip_next = false;
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if let Some((flag, _)) = lower.split_once('=') {
+            if sensitive_flags.contains(&flag) {
+                let orig_flag = tok.split('=').next().unwrap_or(tok);
+                out.push(format!("{orig_flag}=[REDACTED]"));
+                continue;
+            }
+        } else if sensitive_flags.contains(&lower.as_str()) {
+            out.push(tok.to_string());
+            skip_next = true;
+            continue;
+        }
+        out.push(tok.to_string());
+    }
+    out.join(" ")
+}
+
 fn default_extensions_for(cat: FileCategory) -> Vec<String> {
     match cat {
-        FileCategory::Videos => vec!["mp4", "mkv", "webm", "avi", "mov"],
-        FileCategory::Audio => vec!["mp3", "m4a", "wav", "flac", "opus"],
-        FileCategory::Images => vec!["jpg", "jpeg", "png", "webp", "gif"],
-        FileCategory::Documents => vec!["pdf", "docx", "xlsx", "pptx", "txt"],
-        FileCategory::Archives => vec!["zip", "7z", "rar", "tar", "gz"],
-        FileCategory::Software => vec!["exe", "msi", "msix", "iso"],
+        FileCategory::Videos => vec!["mp4", "mkv", "webm", "avi", "mov", "flv", "wmv", "m4v"],
+        FileCategory::Audio => vec!["mp3", "m4a", "wav", "flac", "ogg", "opus", "aac", "wma"],
+        FileCategory::Images => vec!["jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "ico"],
+        FileCategory::Documents => {
+            vec![
+                "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "md",
+            ]
+        }
+        FileCategory::Archives => vec!["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst"],
+        FileCategory::Software => vec!["exe", "msi", "msix", "appx", "bat", "cmd", "ps1", "iso"],
         FileCategory::Torrents => vec!["torrent"],
         FileCategory::Others => vec![],
     }

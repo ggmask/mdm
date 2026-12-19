@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS downloads (
 
 CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads(status);
 CREATE INDEX IF NOT EXISTS idx_downloads_engine ON downloads(engine);
+CREATE INDEX IF NOT EXISTS idx_downloads_created ON downloads(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS download_segments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -117,9 +118,9 @@ CREATE TABLE IF NOT EXISTS history (
     finished_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_history_finished ON history(finished_at DESC);
-CREATE INDEX IF NOT EXISTS idx_history_name ON history(name);
+CREATE INDEX IF NOT EXISTS idx_history_finished ON history(finished_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_engine ON history(engine);
+CREATE INDEX IF NOT EXISTS idx_history_status ON history(final_status);
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -130,6 +131,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
 
 CREATE TABLE IF NOT EXISTS engine_versions (
     engine_kind TEXT PRIMARY KEY,
@@ -148,4 +150,34 @@ CREATE TABLE IF NOT EXISTS engine_versions (
     secondary_ok INTEGER NOT NULL DEFAULT 1,
     secondary_status TEXT
 );
+"#;
+
+pub const SCHEMA_V3_INDEXES_AND_FTS: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_downloads_created ON downloads(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_history_finished_id ON history(finished_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_history_status ON history(final_status);
+CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
+    name,
+    url,
+    content='history',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS history_ai AFTER INSERT ON history BEGIN
+    INSERT INTO history_fts(rowid, name, url) VALUES (new.id, new.name, new.url);
+END;
+
+CREATE TRIGGER IF NOT EXISTS history_ad AFTER DELETE ON history BEGIN
+    INSERT INTO history_fts(history_fts, rowid, name, url) VALUES ('delete', old.id, old.name, old.url);
+END;
+
+CREATE TRIGGER IF NOT EXISTS history_au AFTER UPDATE ON history BEGIN
+    INSERT INTO history_fts(history_fts, rowid, name, url) VALUES ('delete', old.id, old.name, old.url);
+    INSERT INTO history_fts(rowid, name, url) VALUES (new.id, new.name, new.url);
+END;
+
+INSERT INTO history_fts(history_fts) VALUES('rebuild');
 "#;

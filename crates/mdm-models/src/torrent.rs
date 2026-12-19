@@ -27,13 +27,39 @@ pub struct TorrentPreview {
 
 impl TorrentPreview {
     pub fn is_executable_name(path: &str) -> bool {
-        let lower = path.to_ascii_lowercase();
+        // Strip trailing dots and spaces because Windows normalizes them away on execution.
+        let normalized = path.trim_end_matches(['.', ' ']).to_ascii_lowercase();
         [
-            ".exe", ".msi", ".msix", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".scr", ".com", ".pif",
-            ".hta", ".dll",
+            ".exe",
+            ".msi",
+            ".msix",
+            ".msixbundle",
+            ".appx",
+            ".appxbundle",
+            ".bat",
+            ".cmd",
+            ".ps1",
+            ".psm1",
+            ".vbs",
+            ".vbe",
+            ".js",
+            ".jse",
+            ".wsf",
+            ".wsh",
+            ".scr",
+            ".com",
+            ".pif",
+            ".hta",
+            ".dll",
+            ".sys",
+            ".lnk",
+            ".jar",
+            ".reg",
+            ".msc",
+            ".cpl",
         ]
         .iter()
-        .any(|ext| lower.ends_with(ext))
+        .any(|ext| normalized.ends_with(ext))
     }
 }
 

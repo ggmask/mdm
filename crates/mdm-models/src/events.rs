@@ -212,6 +212,37 @@ pub struct EngineBinaryInfo {
     pub op_progress: Option<f32>,
 }
 
+impl EngineBinaryInfo {
+    /// Recomputes `update_available` and `lifecycle` from installation, health,
+    /// source, and version fields so persistence layers do not duplicate rules.
+    pub fn refresh_lifecycle(&mut self) {
+        self.update_available = match (&self.version, &self.latest_version) {
+            (Some(v), Some(l)) if !l.is_empty() => {
+                let a = v.trim().trim_start_matches('v');
+                let b = l.trim().trim_start_matches('v');
+                a != b && !a.starts_with(&format!("{b}-"))
+            }
+            _ => false,
+        };
+        self.lifecycle = if !self.installed {
+            ComponentLifecycleState::NotInstalled
+        } else if !self.healthy || !self.secondary_binaries_ok {
+            ComponentLifecycleState::Corrupted
+        } else if self.update_available {
+            ComponentLifecycleState::Outdated
+        } else if matches!(
+            self.install_source,
+            ComponentInstallSource::CustomOverride
+                | ComponentInstallSource::SystemPath
+                | ComponentInstallSource::WinGet
+        ) {
+            ComponentLifecycleState::ExternalOverride
+        } else {
+            ComponentLifecycleState::Installed
+        };
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SpeedSample {
     pub timestamp_secs: f64,
@@ -263,6 +294,8 @@ pub enum AppEvent {
         message: String,
     },
     QueueCompleted,
+    SchedulesUpdated,
+    StateReloaded,
     EngineHealthUpdated(Vec<EngineBinaryInfo>),
     ComponentOperationProgress {
         kind: ManagedEngineKind,

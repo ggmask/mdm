@@ -34,7 +34,6 @@ tokio = { version = "1.54", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
 futures-util = "0.3.34"
 async-trait = "0.1.92"
-bytes = "1.10"
 
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "json", "stream", "socks", "system-proxy"] }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "backup"] }
@@ -78,3 +77,9 @@ windows-sys = { version = "0.101.0", features = [
 
 axum = "0.8"
 tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

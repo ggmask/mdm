@@ -172,13 +172,22 @@ pub fn render_scheduler_page(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let valid_time =
                     chrono::NaiveTime::parse_from_str(state.start_time.trim(), "%H:%M").is_ok();
+                let valid_stop = state.stop_time.trim().is_empty()
+                    || chrono::NaiveTime::parse_from_str(state.stop_time.trim(), "%H:%M").is_ok();
+                let valid_date = state.start_date.trim().is_empty()
+                    || chrono::NaiveDate::parse_from_str(state.start_date.trim(), "%Y-%m-%d")
+                        .is_ok();
                 let valid_target =
                     state.action != ScheduleAction::StartTask || state.target_task_id.is_some();
+                let can_submit = valid_time
+                    && valid_stop
+                    && valid_date
+                    && valid_target
+                    && !state.name.trim().is_empty();
                 if ui
-                    .add_enabled_ui(
-                        valid_time && valid_target && !state.name.trim().is_empty(),
-                        |ui| primary_icon_button(ui, palette, IconName::Plus, "Add Schedule"),
-                    )
+                    .add_enabled_ui(can_submit, |ui| {
+                        primary_icon_button(ui, palette, IconName::Plus, "Add Schedule")
+                    })
                     .inner
                     .clicked()
                 {
@@ -204,8 +213,23 @@ pub fn render_scheduler_page(
                         last_run_at: None,
                         next_run_at: None,
                         active_until: None,
+                        weekly_weekday: None,
                     };
                     out = SchedulerPageAction::Upsert(rule);
+                }
+                if !can_submit {
+                    let msg = if state.name.trim().is_empty() {
+                        "Enter a rule name"
+                    } else if !valid_time {
+                        "Invalid start time (HH:MM)"
+                    } else if !valid_stop {
+                        "Invalid stop time (HH:MM)"
+                    } else if !valid_date {
+                        "Invalid date (YYYY-MM-DD)"
+                    } else {
+                        "Select a target task"
+                    };
+                    ui.label(RichText::new(msg).size(11.5).color(palette.warning));
                 }
             });
         });

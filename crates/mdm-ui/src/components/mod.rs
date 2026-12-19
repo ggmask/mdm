@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, TextureHandle, Ui, vec2};
 use mdm_models::{
-    DownloadEngineKind, DownloadId, DownloadState, DownloadTask, FileCategory, Priority,
+    DownloadEngineKind, DownloadId, DownloadState, DownloadTask, FileCategory, Priority, QueueKind,
 };
 
 use crate::icons::{Icon, IconName};
@@ -50,6 +50,9 @@ pub enum UiCommand {
     StopTorrentSeeding(DownloadId),
     PauseAll,
     ResumeAll,
+    CancelAllActive,
+    CancelAllActiveForEngine(DownloadEngineKind),
+    CancelQueueActive(QueueKind),
     ClearFailedAndCancelled,
     ClearHistory,
     OpenAddHttpModal(Option<String>),
@@ -232,7 +235,8 @@ pub fn animated_progress_bar(
                 radius,
                 Color32::from_rgba_unmultiplied(255, 255, 255, 65),
             );
-            ui.ctx().request_repaint();
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(66));
         }
     }
 }
@@ -331,12 +335,14 @@ pub fn mini_speedometer(
         },
     );
 
-    resp.on_hover_text(format!(
-        "Download Speedometer\nCurrent: {}\nSession Peak: {}\nScale Max: {}",
-        format_speed(current_bps),
-        format_speed(peak_bps),
-        format_speed(scale_max),
-    ))
+    resp.on_hover_ui(|ui| {
+        ui.label(format!(
+            "Download Speedometer\nCurrent: {}\nSession Peak: {}\nScale Max: {}",
+            format_speed(current_bps),
+            format_speed(peak_bps),
+            format_speed(scale_max),
+        ));
+    })
 }
 
 pub fn category_icon(category: FileCategory, engine: DownloadEngineKind) -> IconName {
@@ -537,6 +543,77 @@ pub fn secondary_icon_button(
     label: &str,
 ) -> egui::Response {
     icon_label_button(ui, palette, Some(icon), label, false, 32.0)
+}
+
+pub fn danger_icon_button(
+    ui: &mut Ui,
+    palette: &MdmPalette,
+    icon: IconName,
+    label: &str,
+) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let font_id = egui::FontId::proportional(12.5);
+    let icon_w = 15.0 + 6.0;
+    let pre_galley =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), font_id.clone(), Color32::PLACEHOLDER);
+    let text_size = pre_galley.size();
+    let desired_w = (text_size.x + icon_w + 24.0).max(64.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(desired_w, 32.0), sense);
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    let hovered = enabled && resp.hovered();
+
+    let (fill, border, fg) = if !enabled {
+        let dim = Color32::from_rgba_unmultiplied(
+            palette.text_muted.r(),
+            palette.text_muted.g(),
+            palette.text_muted.b(),
+            120,
+        );
+        (palette.bg_input, palette.border, dim)
+    } else {
+        let alpha = if pressed {
+            58
+        } else if hovered {
+            42
+        } else {
+            24
+        };
+        let fill = Color32::from_rgba_unmultiplied(
+            palette.danger.r(),
+            palette.danger.g(),
+            palette.danger.b(),
+            alpha,
+        );
+        (fill, palette.danger, palette.danger)
+    };
+
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(8),
+        fill,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Middle,
+    );
+
+    let total_content_w = icon_w + text_size.x;
+    let start_x = rect.center().x - total_content_w * 0.5;
+    let icon_rect =
+        egui::Rect::from_center_size(egui::pos2(start_x + 7.5, rect.center().y), vec2(15.0, 15.0));
+    Icon::new(icon).size(15.0).color(fg).paint_in(ui, icon_rect);
+    let text_pos = egui::pos2(start_x + icon_w, rect.center().y - text_size.y * 0.5);
+    ui.painter()
+        .text(text_pos, egui::Align2::LEFT_TOP, label, font_id, fg);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 pub fn pill_filter_button(

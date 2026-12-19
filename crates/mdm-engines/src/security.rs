@@ -79,10 +79,14 @@ pub fn validate_redirect_url(url: &Url, allow_local_targets: bool) -> Result<(),
 }
 
 fn validate_host_safety(host: &str) -> Result<(), StructuredError> {
+    // Strip brackets and trailing DNS root dots so `localhost.` / `metadata.google.internal.`
+    // cannot bypass hostname checks.
     let clean = host
         .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
-    if clean == "localhost"
+    if clean.is_empty()
+        || clean == "localhost"
         || clean.ends_with(".localhost")
         || clean.ends_with(".local")
         || clean == "metadata.google.internal"
@@ -133,7 +137,11 @@ impl Resolve for SafeDnsResolver {
                         as Box<dyn std::error::Error + Send + Sync>);
                 }
             }
-            let iter: Addrs = Box::new(resolved.into_iter());
+            // Prefer IPv4 over IPv6 when both are returned so NAT64 networks do not stall
+            // on oversized post-quantum TLS 1.3 ClientHello packets when IPv4 is available.
+            let mut sorted = resolved;
+            sorted.sort_by_key(|a| a.is_ipv6());
+            let iter: Addrs = Box::new(sorted.into_iter());
             Ok(iter)
         }) as Pin<Box<dyn std::future::Future<Output = Result<Addrs, _>> + Send>>
     }
@@ -147,29 +155,59 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
 }
 
 fn is_non_public_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
     ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
         || ip.is_broadcast()
         || ip.is_unspecified()
         || ip.is_multicast()
-        // 100.64.0.0/10 CGNAT
-        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64)
+        || o[0] == 0 // 0.0.0.0/8 "This network"
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // 192.0.2.0/24 TEST-NET-1
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // 198.51.100.0/24 TEST-NET-2
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // 203.0.113.0/24 TEST-NET-3
+        || o[0] >= 240 // 240.0.0.0/4 reserved
 }
 
 fn is_non_public_v6(ip: Ipv6Addr) -> bool {
     if let Some(mapped) = ip.to_ipv4_mapped() {
         return is_non_public_v4(mapped);
     }
+    let s = ip.segments();
+    // RFC 6052 well-known NAT64 prefix (`64:ff9b::/96`) embeds an IPv4 address in the
+    // trailing 32 bits. Validate the embedded IPv4 so NAT64 ISP connections work while
+    // still blocking loopback, private, link-local, and cloud-metadata targets.
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        let embedded = Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7]));
+        return is_non_public_v4(embedded);
+    }
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
-        || (ip.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-        || (ip.segments()[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        || (s[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+        || (s[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) // ::/96 IPv4-compatible
+        || s[0] == 0x2002 // 2002::/16 6to4
+        || (s[0] == 0x2001 && s[1] == 0x0000) // 2001::/32 Teredo
+        || (s[0] == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32 documentation
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    &s[..idx]
 }
 
 /// Sanitizes remote or user-supplied filenames to prevent path traversal,
-/// illegal Windows characters, and reserved device names (PRD Section 19.3).
+/// illegal Windows characters, UTF-8 byte overflows, and reserved device names.
 pub fn sanitize_filename(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
 
@@ -196,17 +234,31 @@ pub fn sanitize_filename(raw: &str) -> String {
         cleaned = format!("_{cleaned}");
     }
 
-    if cleaned.len() > 200 {
-        if let Some((name, ext)) = cleaned.rsplit_once('.') {
-            let max_stem = 200usize.saturating_sub(ext.len() + 1);
-            let truncated: String = name.chars().take(max_stem).collect();
-            cleaned = format!("{truncated}.{ext}");
+    const MAX_BYTES: usize = 200;
+    if cleaned.len() > MAX_BYTES {
+        if let Some((name, ext)) = cleaned.rsplit_once('.')
+            && ext.len() < 40
+        {
+            let max_stem = MAX_BYTES.saturating_sub(ext.len() + 1);
+            let truncated = truncate_utf8_bytes(name, max_stem).trim_end_matches(['.', ' ']);
+            let safe_stem = if truncated.is_empty() {
+                "file"
+            } else {
+                truncated
+            };
+            cleaned = format!("{safe_stem}.{ext}");
         } else {
-            cleaned = cleaned.chars().take(200).collect();
+            cleaned = truncate_utf8_bytes(&cleaned, MAX_BYTES)
+                .trim_end_matches(['.', ' '])
+                .to_string();
         }
     }
 
-    cleaned
+    if cleaned.is_empty() {
+        "download.bin".to_string()
+    } else {
+        cleaned
+    }
 }
 
 /// Resolves a destination path safely inside `save_dir`, handling duplicate policies.
@@ -254,22 +306,26 @@ pub fn resolve_safe_destination(
                 .unwrap_or("download");
             let ext = path_obj.extension().and_then(|s| s.to_str());
             for idx in 1..10_000 {
+                let suffix = format!(" ({idx})");
+                let max_stem =
+                    200_usize.saturating_sub(suffix.len() + ext.map_or(0, |e| e.len() + 1));
+                let trimmed_stem = truncate_utf8_bytes(stem, max_stem);
                 let next_name = match ext {
-                    Some(e) if !e.is_empty() => format!("{stem} ({idx}).{e}"),
-                    _ => format!("{stem} ({idx})"),
+                    Some(e) if !e.is_empty() => format!("{trimmed_stem}{suffix}.{e}"),
+                    _ => format!("{trimmed_stem}{suffix}"),
                 };
                 candidate = save_dir.join(next_name);
                 if !candidate.exists() {
                     return Ok(candidate);
                 }
             }
-            Ok(save_dir.join(format!("{}_{safe_name}", uuid::Uuid::new_v4())))
+            Ok(save_dir.join(format!("{}.bin", uuid::Uuid::new_v4())))
         }
     }
 }
 
 /// Applies a user-configured filename template (`{filename}`, `{ext}`, `{category}`, `{date}`)
-/// and sanitizes the resulting filename.
+/// in a single pass so values cannot trigger double-substitution, and sanitizes the result.
 pub fn apply_filename_template(template: &str, raw_filename: &str, category_label: &str) -> String {
     let clean_raw = sanitize_filename(raw_filename);
     let trimmed_tpl = template.trim();
@@ -284,46 +340,108 @@ pub fn apply_filename_template(template: &str, raw_filename: &str, category_labe
     let ext = path_obj.extension().and_then(|s| s.to_str()).unwrap_or("");
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
 
-    let mut rendered = trimmed_tpl
-        .replace("{filename}", stem)
-        .replace("{category}", category_label)
-        .replace("{date}", &date);
-
-    if ext.is_empty() {
-        rendered = rendered.replace(".{ext}", "").replace("{ext}", "");
-    } else {
-        rendered = rendered.replace("{ext}", ext);
+    let mut out = String::with_capacity(trimmed_tpl.len() + clean_raw.len());
+    let mut rest = trimmed_tpl;
+    while let Some(pos) = rest.find('{') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(end) = after.find('}') {
+            let token = &after[..=end];
+            match token {
+                "{filename}" => out.push_str(stem),
+                "{category}" => out.push_str(category_label),
+                "{date}" => out.push_str(&date),
+                "{ext}" => {
+                    if ext.is_empty() && out.ends_with('.') {
+                        out.pop();
+                    } else {
+                        out.push_str(ext);
+                    }
+                }
+                _ => out.push_str(token),
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(after);
+            rest = "";
+        }
     }
+    out.push_str(rest);
 
-    sanitize_filename(&rendered)
+    sanitize_filename(&out)
+}
+
+/// Splits a header value on `;` outside double quotes so quoted semicolons are preserved.
+fn split_header_params(header_val: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (idx, ch) in header_val.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parts.push(header_val[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(header_val[start..].trim());
+    parts
+}
+
+fn unquote_header_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\'
+                && let Some(next) = chars.next()
+            {
+                out.push(next);
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        trimmed.trim_matches('\'').to_string()
+    }
 }
 
 pub fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
-    for part in header_val.split(';') {
-        let trimmed = part.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("filename*")
-            && let Some((_, rest)) = trimmed.split_once('=')
+    let parts = split_header_params(header_val);
+    for trimmed in &parts {
+        if let Some((k, rest)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("filename*")
         {
-            let rest = rest.trim();
-            let val = rest.split("''").nth(1).unwrap_or(rest).trim_matches('"');
+            let rest = rest.trim().trim_matches('"');
+            // RFC 5987 format: charset'lang'value (split strictly twice so '' inside filename survives).
+            let mut segs = rest.splitn(3, '\'');
+            let val = match (segs.next(), segs.next(), segs.next()) {
+                (Some(_), Some(_), Some(v)) => v,
+                _ => rest,
+            };
             let decoded = percent_decode_lossy(val);
             if !decoded.is_empty() {
                 return Some(sanitize_filename(&decoded));
             }
         }
     }
-    for part in header_val.split(';') {
-        let trimmed = part.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("filename")
-            && !lower.starts_with("filename*")
-            && let Some((k, rest)) = trimmed.split_once('=')
+    for trimmed in &parts {
+        if let Some((k, rest)) = trimmed.split_once('=')
             && k.trim().eq_ignore_ascii_case("filename")
         {
-            let val = rest.trim().trim_matches('"').trim_matches('\'');
+            let val = unquote_header_value(rest);
             if !val.is_empty() {
-                return Some(sanitize_filename(val));
+                return Some(sanitize_filename(&val));
             }
         }
     }
@@ -396,6 +514,7 @@ pub fn redact_url_for_logs(raw: &str) -> String {
         "secret",
         "sig",
         "signature",
+        "expires",
         "password",
         "passwd",
         "cookie",
@@ -433,13 +552,50 @@ pub fn redact_sensitive_text(text: &str) -> String {
             || lower.contains("bearer ")
             || lower.contains("rpc-secret")
             || lower.contains("--password")
-            || lower.contains("--all-proxy-passwd")
+            || lower.contains("--cookies")
+            || lower.contains("--all-proxy")
         {
             out.push_str("[REDACTED SENSITIVE LINE]\n");
-        } else {
-            out.push_str(line);
-            out.push('\n');
+            continue;
         }
+        // Scrub any embedded URLs containing userinfo or sensitive query parameters.
+        let mut first = true;
+        for token in line.split_whitespace() {
+            if !first {
+                out.push(' ');
+            }
+            first = false;
+            if token.starts_with("http://")
+                || token.starts_with("https://")
+                || token.starts_with("ftp://")
+                || token.starts_with("socks5://")
+            {
+                out.push_str(&redact_url_for_logs(token));
+            } else {
+                out.push_str(token);
+            }
+        }
+        out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nat64_validates_embedded_ipv4_address() {
+        // GitHub API public IPv4 (20.207.73.85) via NAT64 must be allowed.
+        let public_nat64: IpAddr = "64:ff9b::14cf:4955".parse().unwrap();
+        assert!(!is_non_public_ip(public_nat64));
+
+        // Loopback, private, and cloud metadata via NAT64 must remain blocked.
+        let loopback_nat64: IpAddr = "64:ff9b::7f00:1".parse().unwrap();
+        let private_nat64: IpAddr = "64:ff9b::a00:1".parse().unwrap();
+        let metadata_nat64: IpAddr = "64:ff9b::a9fe:a9fe".parse().unwrap();
+        assert!(is_non_public_ip(loopback_nat64));
+        assert!(is_non_public_ip(private_nat64));
+        assert!(is_non_public_ip(metadata_nat64));
+    }
 }

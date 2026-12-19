@@ -3,7 +3,7 @@ use resvg::{tiny_skia, usvg};
 const BRAND_SVG_BYTES: &[u8] = include_bytes!("../../../assets/icons/icon.svg");
 
 /// Renders `assets/icons/icon.svg` to premultiplied RGBA pixels (`size x size`).
-pub fn render_brand_premultiplied_rgba(size: u32) -> Vec<u8> {
+fn render_brand_premultiplied_rgba(size: u32) -> Vec<u8> {
     let mut pixmap = tiny_skia::Pixmap::new(size, size).expect("valid icon size");
     let opt = usvg::Options::default();
     let resolvers = usvg::Resolvers::default();

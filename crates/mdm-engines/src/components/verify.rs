@@ -8,12 +8,11 @@ use anyhow::{Context, Result};
 use flate2::Crc;
 use flate2::read::DeflateDecoder;
 use mdm_models::ManagedEngineKind;
-use sha2::{Digest, Sha256};
-use tokio::process::Command;
 use url::Url;
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+pub use crate::process::sha256_file;
+
+const MAX_CENTRAL_DIR_BYTES: u64 = 16 * 1024 * 1024;
 
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "api.github.com",
@@ -57,20 +56,6 @@ pub fn validate_component_url(raw_url: &str, allow_local_test_http: bool) -> Res
     }
 
     Ok(())
-}
-
-pub fn sha256_file(path: &Path) -> Result<String> {
-    let mut f = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0_u8; 64 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
 }
 
 pub fn verify_sha256_file(path: &Path, expected_hex: &str) -> Result<String> {
@@ -125,6 +110,35 @@ pub fn parse_sha256_manifest(sums_text: &str, target_filename: &str) -> Option<S
             }
         }
     }
+
+    // Fallback: PowerShell `Get-FileHash` format (used by Deno Windows releases):
+    //   Algorithm : SHA256
+    //   Hash      : <HEX>
+    //   Path      : C:\...\target.zip
+    let mut ps_hash: Option<String> = None;
+    let mut ps_path_matches = false;
+    for line in &lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "hash" {
+                ps_hash = normalize_sha256(val);
+            } else if key == "path" {
+                let fname = val
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(val)
+                    .to_ascii_lowercase();
+                if fname == target_lower {
+                    ps_path_matches = true;
+                }
+            }
+        }
+    }
+    if ps_path_matches {
+        return ps_hash;
+    }
+
     None
 }
 
@@ -145,14 +159,27 @@ pub fn verify_pe_header(path: &Path) -> Result<()> {
         );
     }
     let pe_offset = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if pe_offset < 64 {
+        anyhow::bail!(
+            "{} has invalid PE header offset ({pe_offset})",
+            path.display()
+        );
+    }
     f.seek(SeekFrom::Start(pe_offset))
         .with_context(|| format!("{} has invalid PE header offset", path.display()))?;
-    let mut pe_sig = [0_u8; 4];
-    f.read_exact(&mut pe_sig)
+    let mut pe_hdr = [0_u8; 6];
+    f.read_exact(&mut pe_hdr)
         .with_context(|| format!("{} is truncated before PE signature", path.display()))?;
-    if &pe_sig != b"PE\0\0" {
+    if &pe_hdr[0..4] != b"PE\0\0" {
         anyhow::bail!(
             "{} is not a valid Windows PE executable (missing PE\\0\\0 signature)",
+            path.display()
+        );
+    }
+    let machine = u16::from_le_bytes([pe_hdr[4], pe_hdr[5]]);
+    if machine != 0x8664 {
+        anyhow::bail!(
+            "{} is not a Windows x64 executable (machine {machine:#06x})",
             path.display()
         );
     }
@@ -165,11 +192,12 @@ pub async fn probe_binary_health(
     version_arg: &str,
     kind: ManagedEngineKind,
 ) -> Result<Option<String>> {
-    verify_pe_header(bin_path)?;
+    let check_path = bin_path.to_path_buf();
+    tokio::task::spawn_blocking(move || verify_pe_header(&check_path))
+        .await
+        .context("PE verification task panicked")??;
 
-    let mut cmd = Command::new(bin_path);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut cmd = crate::process::silent_command(bin_path);
     cmd.arg(version_arg)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -255,12 +283,21 @@ pub fn extract_zip_safely(
     if disk_num != 0 || cd_disk != 0 {
         anyhow::bail!("Multi-disk ZIP archives are not supported");
     }
-    let total_entries = read_u16_le(&eocd[10..12]) as usize;
+    let total_entries_raw = read_u16_le(&eocd[10..12]);
+    let cd_size_raw = read_u32_le(&eocd[12..16]);
+    let cd_offset_raw = read_u32_le(&eocd[16..20]);
+    if total_entries_raw == u16::MAX || cd_size_raw == u32::MAX || cd_offset_raw == u32::MAX {
+        anyhow::bail!("ZIP64 archives are not supported");
+    }
+    let total_entries = total_entries_raw as usize;
     if total_entries > MAX_ZIP_ENTRIES {
         anyhow::bail!("ZIP archive exceeds maximum entry limit ({MAX_ZIP_ENTRIES})");
     }
-    let cd_size = read_u32_le(&eocd[12..16]) as u64;
-    let cd_offset = read_u32_le(&eocd[16..20]) as u64;
+    let cd_size = cd_size_raw as u64;
+    let cd_offset = cd_offset_raw as u64;
+    if cd_size > MAX_CENTRAL_DIR_BYTES {
+        anyhow::bail!("ZIP central directory exceeds limit ({MAX_CENTRAL_DIR_BYTES} bytes)");
+    }
 
     if cd_offset + cd_size > file_len {
         anyhow::bail!("Corrupted ZIP central directory bounds");
@@ -279,6 +316,7 @@ pub fn extract_zip_safely(
             anyhow::bail!("Invalid ZIP central directory header");
         }
         let hdr = &cd_buf[cursor..];
+        let version_made_by = read_u16_le(&hdr[4..6]);
         let flags = read_u16_le(&hdr[8..10]);
         let method = read_u16_le(&hdr[10..12]);
         let expected_crc = read_u32_le(&hdr[16..20]);
@@ -298,9 +336,10 @@ pub fn extract_zip_safely(
         let raw_name = String::from_utf8_lossy(&hdr[46..46 + name_len]).to_string();
         cursor = entry_end;
 
-        // Reject Unix symlinks (`S_IFLNK = 0o120000` in upper 16 bits).
+        // Reject Unix symlinks (`S_IFLNK = 0o120000` in upper 16 bits when created on Unix).
+        let made_by_os = version_made_by >> 8;
         let unix_mode = (external_attrs >> 16) & 0o170000;
-        if unix_mode == 0o120000 {
+        if made_by_os == 3 && unix_mode == 0o120000 {
             anyhow::bail!("Refusing symlink entry in ZIP archive: {raw_name}");
         }
         if (flags & 0x0001) != 0 {

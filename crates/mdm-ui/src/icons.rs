@@ -299,10 +299,12 @@ impl Icon {
         img.paint_at(ui, draw_rect);
     }
 
-    /// Renders an animated spinning icon (for `IconName::LoaderCircle`).
+    /// Renders an animated spinning icon (for `IconName::LoaderCircle`), capped at ~20 Hz
+    /// to avoid driving high-refresh displays at 144-240 FPS unnecessarily.
     pub fn paint_spinning(self, ui: &mut Ui) -> Response {
         let t = ui.input(|i| i.time) as f32;
-        ui.ctx().request_repaint();
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
         self.rotate(t * std::f32::consts::TAU).paint(ui)
     }
 }
@@ -317,8 +319,20 @@ fn cached_svg_texture(
     stroke_width: f32,
 ) -> TextureHandle {
     let ppp = ctx.pixels_per_point().max(1.0);
-    // Snap physical pixel resolution cleanly (with gentle minimum 24px for crisp anti-aliasing).
-    let px_size = (logical_size * ppp).ceil().clamp(16.0, 256.0) as u32;
+    // Snap physical pixel resolution into discrete buckets to maximize cache hits
+    // across mixed logical sizes and fractional DPI scales.
+    let raw_px = (logical_size * ppp).ceil().clamp(16.0, 256.0) as u32;
+    let px_size = match raw_px {
+        0..=16 => 16,
+        17..=20 => 20,
+        21..=24 => 24,
+        25..=32 => 32,
+        33..=48 => 48,
+        49..=64 => 64,
+        65..=96 => 96,
+        97..=128 => 128,
+        _ => 256,
+    };
     let stroke_tenths = (stroke_width * 10.0).round().clamp(10.0, 40.0) as u8;
     let key = (name, px_size, stroke_tenths);
 

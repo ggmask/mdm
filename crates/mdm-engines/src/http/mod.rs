@@ -19,7 +19,6 @@ use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
 };
 use reqwest::{Client, Proxy, StatusCode, redirect};
-use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
@@ -31,7 +30,35 @@ use crate::throttle::BandwidthLimiter;
 use crate::traits::{DownloadEngine, EngineCapabilities, EngineUpdate, EngineUpdateTx};
 
 const MIN_SEGMENT_SIZE: u64 = 256 * 1024; // 256 KiB
-const WRITE_BUFFER_BYTES: usize = 128 * 1024; // 128 KiB positional write batching
+const WRITE_BUFFER_BYTES: usize = 512 * 1024; // 512 KiB positional write batching
+
+/// Sleeps with exponential backoff and deterministic jitter, returning `false`
+/// immediately if `cancel` or `fallback` fires so pause/cancel never stalls 16s.
+async fn retry_backoff(
+    attempt: u32,
+    cancel: &CancellationToken,
+    fallback: Option<&CancellationToken>,
+) -> bool {
+    let base_ms = 1000_u64.saturating_mul(1_u64 << attempt.min(4));
+    let jitter_ms = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_millis() as u64)
+        % 250;
+    let delay = Duration::from_millis(base_ms + jitter_ms);
+    if let Some(fb) = fallback {
+        tokio::select! {
+            _ = cancel.cancelled() => false,
+            _ = fb.cancelled() => false,
+            _ = tokio::time::sleep(delay) => true,
+        }
+    } else {
+        tokio::select! {
+            _ = cancel.cancelled() => false,
+            _ = tokio::time::sleep(delay) => true,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct HttpEngineConfig {
@@ -201,7 +228,9 @@ impl HttpEngine {
 
         {
             let mut active = self.active.lock().await;
-            active.insert(task_id.clone(), handle.clone());
+            if let Some(prev) = active.insert(task_id.clone(), handle.clone()) {
+                prev.lock().await.cancel_token.cancel();
+            }
         }
 
         let db = self.db.clone();
@@ -432,13 +461,13 @@ async fn execute_http_download(
         metadata: Box::new(task.metadata.clone()),
     });
 
-    // Determine segment plan.
+    // Determine segment plan (honor existing multi-segment resume even if user lowered `connections`).
     let requested_conns = task.connections.clamp(1, 32);
     let can_multi = probe.accept_ranges
         && probe
             .total_size
             .is_some_and(|sz| sz >= MIN_SEGMENT_SIZE * 2)
-        && requested_conns > 1;
+        && (requested_conns > 1 || segments.len() > 1);
 
     if segments.is_empty() {
         if can_multi {
@@ -652,7 +681,10 @@ async fn execute_http_download(
             }
         }
 
-        if need_single_fallback && !cancel_token.is_cancelled() {
+        if need_single_fallback && first_err.is_none() && !cancel_token.is_cancelled() {
+            // Stop the multi-segment reporter BEFORE switching to single-stream so
+            // stale segment rows cannot overwrite the single-stream record.
+            reporter_cancel.cancel();
             let _ = tx.send(EngineUpdate::LogEvent {
                 task_id: task.id.clone(),
                 event_type: "fallback".to_string(),
@@ -670,6 +702,10 @@ async fn execute_http_download(
                 downloaded_bytes: 0,
                 state: SegmentState::Downloading,
             }];
+            {
+                let mut guard = seg_states.lock().await;
+                *guard = single_seg.clone();
+            }
             let _ = db.replace_segments(&task.id, &single_seg);
             download_single_stream(
                 &client,
@@ -781,14 +817,11 @@ async fn execute_http_download(
         None
     };
 
-    // Atomic rename from .mdm-partial to final destination (with brief retry for Windows AV scanners).
+    // Atomic replace from .mdm-partial to final destination (with brief retry for Windows AV scanners).
     if partial_path != task.file_path {
-        if task.file_path.exists() {
-            let _ = tokio::fs::remove_file(&task.file_path).await;
-        }
         let mut rename_err = None;
         for attempt in 0..5 {
-            match tokio::fs::rename(&partial_path, &task.file_path).await {
+            match crate::process::atomic_replace_file(&partial_path, &task.file_path) {
                 Ok(()) => {
                     rename_err = None;
                     break;
@@ -884,7 +917,9 @@ async fn download_segment_with_retries(
             Err(err) => {
                 if err.retryable && attempt < max_retries {
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_secs(1 << attempt.min(4))).await;
+                    if !retry_backoff(attempt, &cancel, Some(&fallback)).await {
+                        return Ok(SegmentResult::Done);
+                    }
                     continue;
                 }
                 set_segment_state(&seg_states, idx, SegmentState::Failed).await;
@@ -904,7 +939,9 @@ async fn download_segment_with_retries(
             );
             if err.retryable && attempt < max_retries {
                 attempt += 1;
-                tokio::time::sleep(Duration::from_secs(1 << attempt.min(4))).await;
+                if !retry_backoff(attempt, &cancel, Some(&fallback)).await {
+                    return Ok(SegmentResult::Done);
+                }
                 continue;
             }
             set_segment_state(&seg_states, idx, SegmentState::Failed).await;
@@ -968,8 +1005,8 @@ async fn download_segment_with_retries(
                 }
                 _ = fallback.cancelled() => return Ok(SegmentResult::Done),
                 _ = async {
-                    global_limiter.acquire(to_write).await;
                     task_limiter.acquire(to_write).await;
+                    global_limiter.acquire(to_write).await;
                 } => {}
             }
 
@@ -1009,7 +1046,9 @@ async fn download_segment_with_retries(
         if let Some(err) = stream_err {
             if err.retryable && attempt < max_retries {
                 attempt += 1;
-                tokio::time::sleep(Duration::from_secs(1 << attempt.min(4))).await;
+                if !retry_backoff(attempt, &cancel, Some(&fallback)).await {
+                    return Ok(SegmentResult::Done);
+                }
                 continue;
             }
             set_segment_state(&seg_states, idx, SegmentState::Failed).await;
@@ -1023,7 +1062,9 @@ async fn download_segment_with_retries(
         }
         if attempt < max_retries {
             attempt += 1;
-            tokio::time::sleep(Duration::from_secs(1 << attempt.min(4))).await;
+            if !retry_backoff(attempt, &cancel, Some(&fallback)).await {
+                return Ok(SegmentResult::Done);
+            }
             continue;
         }
         set_segment_state(&seg_states, idx, SegmentState::Failed).await;
@@ -1072,7 +1113,9 @@ async fn download_single_stream(
             Err(err) => {
                 if err.retryable && attempt < max_retries {
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_secs(1 << attempt.min(4))).await;
+                    if !retry_backoff(attempt, &cancel, None).await {
+                        return Ok(());
+                    }
                     continue;
                 }
                 return Err(err);
@@ -1086,13 +1129,16 @@ async fn download_single_stream(
             );
             if err.retryable && attempt < max_retries {
                 attempt += 1;
-                tokio::time::sleep(Duration::from_secs(1 << attempt.min(4))).await;
+                if !retry_backoff(attempt, &cancel, None).await {
+                    return Ok(());
+                }
                 continue;
             }
             return Err(err);
         }
 
         total_downloaded.store(0, Ordering::Relaxed);
+        let _ = shared_file.set_len(0);
         let mut offset = 0_u64;
         let mut stream = resp.bytes_stream();
         let mut stream_err: Option<StructuredError> = None;
@@ -1125,8 +1171,8 @@ async fn download_single_stream(
                     return Ok(());
                 }
                 _ = async {
-                    global_limiter.acquire(len).await;
                     task_limiter.acquire(len).await;
+                    global_limiter.acquire(len).await;
                 } => {}
             }
 
@@ -1159,7 +1205,9 @@ async fn download_single_stream(
         if let Some(err) = stream_err {
             if err.retryable && attempt < max_retries {
                 attempt += 1;
-                tokio::time::sleep(Duration::from_secs(1 << attempt.min(4))).await;
+                if !retry_backoff(attempt, &cancel, None).await {
+                    return Ok(());
+                }
                 continue;
             }
             return Err(err);
@@ -1169,7 +1217,9 @@ async fn download_single_stream(
         {
             if attempt < max_retries {
                 attempt += 1;
-                tokio::time::sleep(Duration::from_secs(1 << attempt.min(4))).await;
+                if !retry_backoff(attempt, &cancel, None).await {
+                    return Ok(());
+                }
                 continue;
             }
             return Err(StructuredError::network_unavailable(format!(
@@ -1294,13 +1344,28 @@ fn validate_content_range(header: &str, expected_start: u64) -> bool {
     let Some(rest) = trimmed.strip_prefix("bytes ") else {
         return false;
     };
-    let Some((range_part, _total)) = rest.split_once('/') else {
+    let Some((range_part, total_str)) = rest.split_once('/') else {
         return false;
     };
-    let Some((start_str, _end_str)) = range_part.split_once('-') else {
+    let Some((start_str, end_str)) = range_part.split_once('-') else {
         return false;
     };
-    start_str.trim().parse::<u64>().ok() == Some(expected_start)
+    let Ok(start) = start_str.trim().parse::<u64>() else {
+        return false;
+    };
+    let Ok(end) = end_str.trim().parse::<u64>() else {
+        return false;
+    };
+    if start != expected_start || end < start {
+        return false;
+    }
+    if total_str.trim() != "*"
+        && let Ok(total) = total_str.trim().parse::<u64>()
+        && end >= total
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -1425,14 +1490,14 @@ fn extract_probe_from_response(
                     .and_then(|(_, tot)| tot.trim().parse::<u64>().ok())
             })
     } else {
+        // Preserve `Content-Length: 0` so legitimate empty files do not fail with HTTP 416.
         headers
             .get(CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .filter(|&sz| sz > 0)
     };
 
-    let accept_ranges = is_partial
+    let accept_ranges = (is_partial && total_size.is_some())
         || headers
             .get("accept-ranges")
             .and_then(|v| v.to_str().ok())
@@ -1567,11 +1632,10 @@ fn build_client(
         // Always enforce TLS validation per PRD Section 6.5 unless explicitly overridden.
         .danger_accept_invalid_certs(!cfg.verify_tls);
 
-    let effective_proxy = meta
-        .proxy_url
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| cfg.proxy_url.as_deref().filter(|s| !s.trim().is_empty()));
+    let task_proxy = meta.proxy_url.as_deref().filter(|s| !s.trim().is_empty());
+    let global_proxy = cfg.proxy_url.as_deref().filter(|s| !s.trim().is_empty());
+    let using_global_proxy = task_proxy.is_none() && global_proxy.is_some();
+    let effective_proxy = task_proxy.or(global_proxy);
 
     if let Some(proxy_str) = effective_proxy {
         let parsed_proxy = url::Url::parse(proxy_str.trim()).map_err(|e| {
@@ -1592,7 +1656,9 @@ fn build_client(
                 redact_url_for_logs(proxy_str)
             ))
         })?;
-        if let (Some(u), Some(p)) = (&cfg.proxy_username, &cfg.proxy_password)
+        // Never leak global proxy credentials to a per-task override proxy URL.
+        if using_global_proxy
+            && let (Some(u), Some(p)) = (&cfg.proxy_username, &cfg.proxy_password)
             && !u.is_empty()
         {
             proxy = proxy.basic_auth(u, p);
@@ -1690,34 +1756,33 @@ fn build_request_headers(
     }
 
     for (k, v) in &meta.custom_headers {
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            headers.insert(name, val);
+        if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+            return Err(StructuredError::invalid_url(
+                "Custom HTTP header contains invalid newline characters.",
+            ));
         }
+        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
+            StructuredError::invalid_url(format!("Invalid custom header name '{k}': {e}"))
+        })?;
+        // Never allow custom_headers to silently overwrite decrypted Authorization/Cookie headers.
+        if (name == AUTHORIZATION || name == COOKIE) && headers.contains_key(&name) {
+            tracing::warn!(header = %name, "Skipped custom header that would override stored credentials");
+            continue;
+        }
+        let val = HeaderValue::from_str(v).map_err(|e| {
+            StructuredError::invalid_url(format!("Invalid value for custom header '{k}': {e}"))
+        })?;
+        headers.insert(name, val);
     }
     Ok(headers)
 }
 
 async fn compute_sha256(path: &Path) -> Result<String, StructuredError> {
     let p = path.to_path_buf();
-    tokio::task::spawn_blocking(move || -> io::Result<String> {
-        let mut f = File::open(p)?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0_u8; 64 * 1024];
-        loop {
-            let n = io::Read::read(&mut f, &mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        Ok(hex::encode(hasher.finalize()))
-    })
-    .await
-    .map_err(|e| StructuredError::integrity_failure(e.to_string()))?
-    .map_err(|e| StructuredError::integrity_failure(e.to_string()))
+    tokio::task::spawn_blocking(move || crate::process::sha256_file(&p))
+        .await
+        .map_err(|e| StructuredError::integrity_failure(e.to_string()))?
+        .map_err(|e| StructuredError::integrity_failure(e.to_string()))
 }
 
 fn map_reqwest_error(err: reqwest::Error) -> StructuredError {

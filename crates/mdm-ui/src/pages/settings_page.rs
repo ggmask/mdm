@@ -1,16 +1,16 @@
 use std::path::PathBuf;
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2};
-use mdm_core::ManagerSnapshot;
-use mdm_database::credentials::protect_secret;
+use mdm_core::{ManagerSnapshot, protect_secret};
 use mdm_models::{
-    AppSettings, AudioOutputFormat, ComponentInstallSource, DownloadEngineKind, DuplicatePolicy,
-    FileCategory, ManagedEngineKind, ThemeMode, VideoOutputFormat, VideoQualityPreset,
+    AppSettings, AudioOutputFormat, ComponentInstallSource, ComponentOp, DownloadEngineKind,
+    DuplicatePolicy, FileCategory, ManagedEngineKind, ThemeMode, VideoOutputFormat,
+    VideoQualityPreset,
 };
 
 use crate::components::{
-    animated_progress_bar, category_icon, format_bytes, primary_icon_button, secondary_icon_button,
-    status_badge,
+    animated_progress_bar, category_icon, format_bytes, icon_action_button, primary_icon_button,
+    secondary_icon_button, status_badge,
 };
 use crate::icons::{Icon, IconName};
 use crate::theme::{MdmPalette, accent_options};
@@ -164,6 +164,7 @@ pub enum SettingsPageAction {
     InstallOrUpdateComponent(ManagedEngineKind),
     InstallAllMissingComponents,
     RepairComponent(ManagedEngineKind),
+    CancelComponentOp(ManagedEngineKind),
     RollbackComponent(ManagedEngineKind),
     UninstallComponent(ManagedEngineKind),
     BackupDatabase(PathBuf),
@@ -204,25 +205,32 @@ pub fn render_settings_page(
             {
                 let dl_kb = state.global_dl_kb.trim().parse::<u64>().unwrap_or(0);
                 let ul_kb = state.global_ul_kb.trim().parse::<u64>().unwrap_or(0);
-                draft.network.global_download_limit_bps = (dl_kb > 0).then_some(dl_kb * 1024);
-                draft.network.global_upload_limit_bps = (ul_kb > 0).then_some(ul_kb * 1024);
+                draft.network.global_download_limit_bps =
+                    (dl_kb > 0).then_some(dl_kb.saturating_mul(1024));
+                draft.network.global_upload_limit_bps =
+                    (ul_kb > 0).then_some(ul_kb.saturating_mul(1024));
 
                 let t_dl_kb = state.torrent_dl_kb.trim().parse::<u64>().unwrap_or(0);
                 let t_ul_kb = state.torrent_ul_kb.trim().parse::<u64>().unwrap_or(0);
-                draft.torrent.global_download_limit_bps = (t_dl_kb > 0).then_some(t_dl_kb * 1024);
-                draft.torrent.global_upload_limit_bps = (t_ul_kb > 0).then_some(t_ul_kb * 1024);
+                draft.torrent.global_download_limit_bps =
+                    (t_dl_kb > 0).then_some(t_dl_kb.saturating_mul(1024));
+                draft.torrent.global_upload_limit_bps =
+                    (t_ul_kb > 0).then_some(t_ul_kb.saturating_mul(1024));
 
                 let ratio = state
                     .torrent_seed_ratio_input
                     .trim()
                     .parse::<f64>()
                     .unwrap_or(0.0);
-                draft.torrent.default_seed_ratio = (ratio > 0.0).then_some(ratio);
+                draft.torrent.default_seed_ratio =
+                    (ratio.is_finite() && ratio > 0.0).then_some(ratio);
 
-                if !state.proxy_pass_input.is_empty()
-                    && let Ok(enc) = protect_secret(&state.proxy_pass_input)
-                {
-                    draft.network.proxy_password_protected = Some(enc);
+                let mut secret_err = None;
+                if !state.proxy_pass_input.is_empty() {
+                    match protect_secret(&state.proxy_pass_input) {
+                        Ok(enc) => draft.network.proxy_password_protected = Some(enc),
+                        Err(e) => secret_err = Some(e.to_string()),
+                    }
                 }
 
                 draft.clipboard.ignored_domains = state
@@ -232,7 +240,11 @@ pub fn render_settings_page(
                     .filter(|s| !s.is_empty())
                     .collect();
 
-                for (rule, raw_exts) in draft.categories.iter_mut().zip(state.category_exts_inputs.iter()) {
+                for (rule, raw_exts) in draft
+                    .categories
+                    .iter_mut()
+                    .zip(state.category_exts_inputs.iter())
+                {
                     rule.extensions = raw_exts
                         .split(',')
                         .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
@@ -240,8 +252,13 @@ pub fn render_settings_page(
                         .collect();
                 }
 
-                state.dirty = false;
-                action = SettingsPageAction::Save(Box::new(draft));
+                if let Some(err_msg) = secret_err {
+                    ui.colored_label(palette.danger, format!("Failed to encrypt proxy password: {err_msg}"));
+                } else {
+                    // Keep `state.dirty = true` until `AsyncResult::SettingsSaved` confirms persistence.
+                    draft.general.language = "en-US".to_string();
+                    action = SettingsPageAction::Save(Box::new(draft));
+                }
             }
 
             if state.dirty {
@@ -393,35 +410,7 @@ pub fn render_settings_page(
                                         "Show completion and error toasts",
                                         &mut s.general.notifications_enabled,
                                     );
-                                    setting_row(ui, palette, "Interface language", |ui| {
-                                        egui::ComboBox::from_id_salt("set_lang_combo")
-                                            .selected_text(match s.general.language.as_str() {
-                                                "en-GB" => "English (UK)",
-                                                _ => "English (US)",
-                                            })
-                                            .show_ui(ui, |ui| {
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut s.general.language,
-                                                        "en-US".to_string(),
-                                                        "English (US)",
-                                                    )
-                                                    .changed()
-                                                {
-                                                    state.dirty = true;
-                                                }
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut s.general.language,
-                                                        "en-GB".to_string(),
-                                                        "English (UK)",
-                                                    )
-                                                    .changed()
-                                                {
-                                                    state.dirty = true;
-                                                }
-                                            });
-                                    });
+                                    // Interface is English (US) only.
                                     state.dirty |= path_row(
                                         ui,
                                         palette,
@@ -1536,11 +1525,48 @@ pub fn render_settings_page(
                                                             .size(14.0)
                                                             .color(palette.accent)
                                                             .paint_spinning(ui);
+                                                        let label_text = match eng.op_progress {
+                                                            Some(p) if p > 0.0 => {
+                                                                format!(
+                                                                    "{} ({}%)",
+                                                                    op.label(),
+                                                                    (p * 100.0).round().clamp(0.0, 100.0) as u32
+                                                                )
+                                                            }
+                                                            _ => op.label().to_string(),
+                                                        };
                                                         ui.label(
-                                                            RichText::new(op.label())
+                                                            RichText::new(label_text)
                                                                 .size(11.5)
                                                                 .color(palette.accent),
                                                         );
+                                                        if matches!(
+                                                            op,
+                                                            ComponentOp::Installing
+                                                                | ComponentOp::Updating
+                                                                | ComponentOp::Repairing
+                                                        ) {
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    if icon_action_button(
+                                                                        ui,
+                                                                        palette,
+                                                                        IconName::X,
+                                                                        "Cancel component download",
+                                                                        palette.danger,
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        action = SettingsPageAction::CancelComponentOp(
+                                                                            eng.kind,
+                                                                        );
+                                                                    }
+                                                                },
+                                                            );
+                                                        }
                                                     });
                                                     animated_progress_bar(
                                                         ui,
@@ -1672,7 +1698,6 @@ pub fn render_settings_page(
                                                             }
                                                         };
                                                         if has_override
-                                                            && eng.install_source == ComponentInstallSource::CustomOverride
                                                             && secondary_icon_button(
                                                                 ui,
                                                                 palette,

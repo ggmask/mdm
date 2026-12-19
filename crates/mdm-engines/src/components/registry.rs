@@ -195,7 +195,11 @@ fn matches_component_asset(kind: ManagedEngineKind, name: &str) -> bool {
     match kind {
         ManagedEngineKind::YtDlp => name == "yt-dlp.exe",
         ManagedEngineKind::Ffmpeg => {
-            lower.starts_with("ffmpeg-") && lower.ends_with("-essentials_build.zip")
+            lower.starts_with("ffmpeg-")
+                && lower.ends_with("-essentials_build.zip")
+                && !lower.contains("arm64")
+                && !lower.contains("linux")
+                && !lower.contains("macos")
         }
         ManagedEngineKind::Aria2 => {
             lower.starts_with("aria2-") && lower.contains("win-64bit") && lower.ends_with(".zip")

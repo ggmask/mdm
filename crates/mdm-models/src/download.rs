@@ -135,6 +135,8 @@ impl DownloadState {
         )
     }
 
+    /// Terminal for active engine work (`Completed` or `Cancelled`).
+    /// Users may still explicitly re-queue a `Cancelled` task via `can_retry()`.
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Cancelled)
     }
@@ -316,6 +318,19 @@ pub enum FileCategory {
 }
 
 impl FileCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Videos => "videos",
+            Self::Audio => "audio",
+            Self::Images => "images",
+            Self::Documents => "documents",
+            Self::Archives => "archives",
+            Self::Software => "software",
+            Self::Torrents => "torrents",
+            Self::Others => "others",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Videos => "Videos",
@@ -367,9 +382,9 @@ impl FileCategory {
         if engine == DownloadEngineKind::Torrent {
             return Self::Torrents;
         }
-        let ext = filename
-            .rsplit('.')
-            .next()
+        let ext = std::path::Path::new(filename)
+            .extension()
+            .and_then(|s| s.to_str())
             .unwrap_or("")
             .trim_start_matches('.')
             .to_ascii_lowercase();
@@ -501,6 +516,9 @@ pub struct DownloadSegment {
 
 impl DownloadSegment {
     pub fn total_bytes(&self) -> u64 {
+        if self.end_byte < self.start_byte {
+            return 0;
+        }
         self.end_byte
             .saturating_sub(self.start_byte)
             .saturating_add(1)
@@ -653,4 +671,29 @@ pub struct NewHttpDownloadRequest {
     pub auto_extract_archive: bool,
     #[serde(default)]
     pub duplicate_override: Option<crate::settings::DuplicatePolicy>,
+}
+
+impl NewHttpDownloadRequest {
+    pub fn simple(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            filename: None,
+            save_dir: None,
+            connections: None,
+            priority: Priority::Normal,
+            max_speed_bps: None,
+            checksum_sha256: None,
+            custom_headers: BTreeMap::new(),
+            user_agent: None,
+            referer: None,
+            cookies: None,
+            auth_username: None,
+            auth_password: None,
+            auth_header: None,
+            proxy_url: None,
+            auto_start: true,
+            auto_extract_archive: false,
+            duplicate_override: None,
+        }
+    }
 }

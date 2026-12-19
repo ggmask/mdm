@@ -1,7 +1,9 @@
-use anyhow::Result;
-use chrono::{DateTime, Utc};
+use anyhow::{Context, Result};
+use chrono::Utc;
 use mdm_models::{Priority, QueueConfig, QueueItem, QueueKind};
 use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::repositories::helpers::{format_dt, parse_dt_row};
 
 pub fn upsert_queue_item(conn: &Connection, item: &QueueItem) -> Result<()> {
     conn.execute(
@@ -18,7 +20,7 @@ pub fn upsert_queue_item(conn: &Connection, item: &QueueItem) -> Result<()> {
             item.queue_kind.as_str(),
             item.position,
             item.priority.as_i32(),
-            item.added_at.to_rfc3339(),
+            format_dt(item.added_at),
         ],
     )?;
     Ok(())
@@ -44,9 +46,7 @@ pub fn list_queue_items(conn: &Connection) -> Result<Vec<QueueItem>> {
         let kind_str: String = row.get(1)?;
         let priority_i32: i32 = row.get(3)?;
         let added_str: String = row.get(4)?;
-        let added_at = DateTime::parse_from_rfc3339(&added_str)
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
+        let added_at = parse_dt_row(&added_str, 4)?;
         Ok(QueueItem {
             task_id: row.get(0)?,
             queue_kind: QueueKind::from_str_lossy(&kind_str),
@@ -72,14 +72,14 @@ pub fn next_position(conn: &Connection, kind: QueueKind) -> Result<i64> {
 }
 
 pub fn save_queue_config(conn: &Connection, cfg: &QueueConfig) -> Result<()> {
-    let json = serde_json::to_string(cfg)?;
+    let json = serde_json::to_string(cfg).context("serialize queue_config")?;
     conn.execute(
         "
         INSERT INTO settings (key, value_json, updated_at)
         VALUES ('queue_config', ?1, ?2)
         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
         ",
-        params![json, Utc::now().to_rfc3339()],
+        params![json, format_dt(Utc::now())],
     )?;
     Ok(())
 }
@@ -92,5 +92,12 @@ pub fn load_queue_config(conn: &Connection) -> Result<Option<QueueConfig>> {
             |row| row.get(0),
         )
         .optional()?;
-    Ok(json.and_then(|s| serde_json::from_str(&s).ok()))
+    match json {
+        Some(s) => {
+            let parsed = serde_json::from_str(&s)
+                .context("stored queue_config JSON is corrupted or incompatible")?;
+            Ok(Some(parsed))
+        }
+        None => Ok(None),
+    }
 }

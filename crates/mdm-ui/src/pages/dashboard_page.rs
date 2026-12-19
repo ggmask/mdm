@@ -3,8 +3,8 @@ use mdm_core::ManagerSnapshot;
 use mdm_models::DownloadState;
 
 use crate::components::{
-    TaskRowOpts, UiCommand, format_bytes, format_speed, primary_icon_button, secondary_icon_button,
-    section_card, stat_card, status_badge, task_row_card,
+    TaskRowOpts, UiCommand, danger_icon_button, format_bytes, format_speed, primary_icon_button,
+    secondary_icon_button, section_card, stat_card, status_badge, task_row_card,
 };
 use crate::icons::{Icon, IconName};
 use crate::theme::MdmPalette;
@@ -166,6 +166,13 @@ pub fn render_dashboard_page(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if secondary_icon_button(ui, palette, IconName::ArrowRight, "View All").clicked() {
                 action = DashboardAction::GoToAllDownloads;
+            }
+            if !active_tasks.is_empty()
+                && danger_icon_button(ui, palette, IconName::X, "Cancel All")
+                    .on_hover_text("Cancel all active and queued downloads")
+                    .clicked()
+            {
+                commands.push(UiCommand::CancelAllActive);
             }
         });
     });

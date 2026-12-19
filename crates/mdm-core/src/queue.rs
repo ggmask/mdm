@@ -7,7 +7,7 @@ use mdm_models::{
     QueueRunState,
 };
 
-/// Centralized queue controller enforcing per-engine concurrency and connection limits (PRD Section 10).
+/// Centralized queue controller enforcing per-engine concurrency and connection limits.
 pub struct QueueManager {
     db: Database,
     pub config: QueueConfig,
@@ -16,13 +16,23 @@ pub struct QueueManager {
 
 impl QueueManager {
     pub fn load(db: Database) -> Self {
-        let config = db.load_queue_config().unwrap_or_default();
-        let items = db.list_queue_items().unwrap_or_default();
-        Self { db, config, items }
+        let config = db.load_queue_config().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "Failed to load queue config; using defaults");
+            QueueConfig::default()
+        });
+        let items = db.list_queue_items().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "Failed to load queue items");
+            Vec::new()
+        });
+        let mut mgr = Self { db, config, items };
+        mgr.sort_items();
+        mgr
     }
 
     pub fn save_config(&self) {
-        let _ = self.db.save_queue_config(&self.config);
+        if let Err(e) = self.db.save_queue_config(&self.config) {
+            tracing::warn!(error = %e, "Failed to persist queue config");
+        }
     }
 
     pub fn enqueue(&mut self, task: &DownloadTask) {
@@ -41,20 +51,26 @@ impl QueueManager {
             priority: task.priority,
             added_at: Utc::now(),
         };
-        let _ = self.db.upsert_queue_item(&item);
+        if let Err(e) = self.db.upsert_queue_item(&item) {
+            tracing::warn!(task_id = %item.task_id, error = %e, "Failed to persist queued item");
+        }
         self.items.push(item);
         self.sort_items();
     }
 
     pub fn remove(&mut self, task_id: &str) {
         self.items.retain(|i| i.task_id != task_id);
-        let _ = self.db.remove_queue_item(task_id);
+        if let Err(e) = self.db.remove_queue_item(task_id) {
+            tracing::warn!(task_id = %task_id, error = %e, "Failed to remove queue item from DB");
+        }
     }
 
     pub fn set_priority(&mut self, task_id: &str, priority: Priority) {
         if let Some(item) = self.items.iter_mut().find(|i| i.task_id == task_id) {
             item.priority = priority;
-            let _ = self.db.upsert_queue_item(item);
+            if let Err(e) = self.db.upsert_queue_item(item) {
+                tracing::warn!(task_id = %task_id, error = %e, "Failed to update queue priority");
+            }
         }
         self.sort_items();
     }
@@ -64,14 +80,12 @@ impl QueueManager {
             return;
         };
         let kind = self.items[idx].queue_kind;
-        if let Some(prev_idx) = (0..idx).rev().find(|&j| self.items[j].queue_kind == kind) {
-            let p_a = self.items[idx].position;
-            let p_b = self.items[prev_idx].position;
-            self.items[idx].position = p_b;
-            self.items[prev_idx].position = p_a;
-            let _ = self.db.upsert_queue_item(&self.items[idx]);
-            let _ = self.db.upsert_queue_item(&self.items[prev_idx]);
-            self.sort_items();
+        let prio = self.items[idx].priority;
+        if let Some(prev_idx) = (0..idx)
+            .rev()
+            .find(|&j| self.items[j].queue_kind == kind && self.items[j].priority == prio)
+        {
+            self.swap_and_renumber(kind, prev_idx, idx);
         }
     }
 
@@ -80,17 +94,29 @@ impl QueueManager {
             return;
         };
         let kind = self.items[idx].queue_kind;
-        if let Some(next_idx) =
-            (idx + 1..self.items.len()).find(|&j| self.items[j].queue_kind == kind)
+        let prio = self.items[idx].priority;
+        if let Some(next_idx) = (idx + 1..self.items.len())
+            .find(|&j| self.items[j].queue_kind == kind && self.items[j].priority == prio)
         {
-            let p_a = self.items[idx].position;
-            let p_b = self.items[next_idx].position;
-            self.items[idx].position = p_b;
-            self.items[next_idx].position = p_a;
-            let _ = self.db.upsert_queue_item(&self.items[idx]);
-            let _ = self.db.upsert_queue_item(&self.items[next_idx]);
-            self.sort_items();
+            self.swap_and_renumber(kind, idx, next_idx);
         }
+    }
+
+    fn swap_and_renumber(&mut self, kind: QueueKind, a: usize, b: usize) {
+        self.items.swap(a, b);
+        let mut pos = 1_i64;
+        for item in &mut self.items {
+            if item.queue_kind == kind {
+                if item.position != pos {
+                    item.position = pos;
+                    if let Err(e) = self.db.upsert_queue_item(item) {
+                        tracing::warn!(task_id = %item.task_id, error = %e, "Failed to persist queue order");
+                    }
+                }
+                pos += 1;
+            }
+        }
+        self.sort_items();
     }
 
     pub fn set_queue_state(&mut self, kind: QueueKind, state: QueueRunState) {
@@ -156,11 +182,12 @@ impl QueueManager {
                 continue;
             }
 
-            let (cur, max) = match item.queue_kind {
-                QueueKind::General => (active_general, self.config.max_simultaneous_general.max(1)),
-                QueueKind::Video => (active_video, self.config.max_simultaneous_video.max(1)),
-                QueueKind::Torrent => (active_torrent, self.config.max_simultaneous_torrent.max(1)),
+            let cur = match item.queue_kind {
+                QueueKind::General => active_general,
+                QueueKind::Video => active_video,
+                QueueKind::Torrent => active_torrent,
             };
+            let max = self.max_simultaneous(item.queue_kind);
 
             if cur >= max {
                 continue;

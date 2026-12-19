@@ -5,12 +5,28 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::join_all};
 use mdm_models::{ComponentInstallSource, ComponentLifecycleState, EngineBinaryInfo};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
+
+/// Awaits `fut`, returning a cancellation error immediately if `cancel_token` fires.
+async fn await_cancellable<T>(
+    fut: impl std::future::Future<Output = T>,
+    cancel_token: Option<&CancellationToken>,
+    display_name: &str,
+) -> Result<T> {
+    match cancel_token {
+        Some(token) => tokio::select! {
+            _ = token.cancelled() => anyhow::bail!("{display_name} cancelled by user"),
+            val = fut => Ok(val),
+        },
+        None => Ok(fut.await),
+    }
+}
 
 use super::registry::{
     ComponentSpec, PackageFormat, clean_release_tag, select_release_asset, spec_for,
@@ -19,6 +35,48 @@ use super::verify::{
     MAX_ARCHIVE_UNCOMPRESSED_BYTES, extract_zip_safely, normalize_sha256, parse_sha256_manifest,
     probe_binary_health, sha256_file, validate_component_url, verify_pe_header, verify_sha256_file,
 };
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn build_component_client(
+    allow_local_test_http: bool,
+    total_timeout: Option<Duration>,
+    read_timeout_secs: u64,
+) -> Result<Client> {
+    let mut b = Client::builder()
+        .user_agent("MaskDownloadManager/1.0")
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(read_timeout_secs))
+        // Avoid oversized post-quantum TLS 1.3 ClientHello packets being silently dropped
+        // by NAT64 IPv6 middleboxes while keeping HTTP/2.0 and full HTTPS verification.
+        .max_tls_version(reqwest::tls::Version::TLS_1_2)
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 8 {
+                return attempt.error("Too many redirects");
+            }
+            if let Err(err) = validate_component_url(attempt.url().as_str(), allow_local_test_http)
+            {
+                return attempt.error(err.to_string());
+            }
+            attempt.follow()
+        }));
+    if let Some(t) = total_timeout {
+        b = b.timeout(t);
+    }
+    if allow_local_test_http {
+        b = b.no_proxy();
+    } else {
+        b = b.dns_resolver(Arc::new(crate::security::SafeDnsResolver));
+    }
+    b.build().context("Failed to build component HTTP client")
+}
 
 pub type ProgressCallback = Arc<dyn Fn(Option<f32>, String) + Send + Sync>;
 
@@ -74,16 +132,21 @@ fn save_manifest_atomic(
     spec: &ComponentSpec,
     manifest: &ComponentManifest,
 ) -> Result<()> {
+    use std::io::Write;
     let dir = component_dir(managed_engines_dir, spec);
     std::fs::create_dir_all(&dir)?;
     let target = dir.join("manifest.json");
     let tmp = dir.join("manifest.json.tmp");
     let json = serde_json::to_string_pretty(manifest)?;
-    std::fs::write(&tmp, json)?;
-    if target.exists() {
-        let _ = std::fs::remove_file(&target);
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
     }
-    std::fs::rename(&tmp, &target)?;
+    if let Err(err) = crate::process::atomic_replace_file(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -357,32 +420,58 @@ pub async fn check_latest_releases_with_base(
         .trim_end_matches('/');
     validate_component_url(base, allow_local_test_http)?;
 
-    let mut client_builder = Client::builder()
-        .user_agent("MaskDownloadManager/1.0")
-        .timeout(Duration::from_secs(15));
-    if allow_local_test_http {
-        client_builder = client_builder.no_proxy();
-    }
-    let client = client_builder.build()?;
+    let client = build_component_client(allow_local_test_http, Some(Duration::from_secs(15)), 15)?;
 
-    for info in infos.iter_mut() {
+    let futs = infos.iter().map(|info| {
         let spec = spec_for(info.kind);
         let url = format!("{base}/repos/{}/releases/latest", spec.github_repo);
-        if let Ok(resp) = client.get(&url).send().await
-            && resp.status().is_success()
-            && let Ok(val) = resp.json::<serde_json::Value>().await
-            && let Some(tag) = val.get("tag_name").and_then(|v| v.as_str())
-        {
-            let clean_tag = clean_release_tag(tag);
-            info.update_available = info
-                .version
-                .as_deref()
-                .is_some_and(|cur| !versions_match(cur, &clean_tag));
-            info.latest_version = Some(clean_tag);
-            if info.update_available && info.healthy {
-                info.lifecycle = ComponentLifecycleState::Outdated;
+        let client = client.clone();
+        async move {
+            let resp = client.get(&url).send().await?;
+            if resp.status() == reqwest::StatusCode::FORBIDDEN
+                || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                anyhow::bail!("GitHub API rate limit reached (HTTP {})", resp.status());
+            }
+            if !resp.status().is_success() {
+                anyhow::bail!("Release check returned HTTP {}", resp.status());
+            }
+            let val = resp.json::<serde_json::Value>().await?;
+            Ok::<_, anyhow::Error>(
+                val.get("tag_name")
+                    .and_then(|v| v.as_str())
+                    .map(clean_release_tag),
+            )
+        }
+    });
+
+    let results = join_all(futs).await;
+    let mut first_err: Option<anyhow::Error> = None;
+    for (info, res) in infos.iter_mut().zip(results) {
+        match res {
+            Ok(Some(clean_tag)) => {
+                info.update_available = info
+                    .version
+                    .as_deref()
+                    .is_some_and(|cur| !versions_match(cur, &clean_tag));
+                info.latest_version = Some(clean_tag);
+                if info.update_available && info.healthy {
+                    info.lifecycle = ComponentLifecycleState::Outdated;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(component = %info.kind.as_str(), error = %format!("{e:#}"), "release check failed");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
             }
         }
+    }
+    if infos.iter().all(|i| i.latest_version.is_none())
+        && let Some(err) = first_err
+    {
+        return Err(err);
     }
     Ok(())
 }
@@ -390,7 +479,7 @@ pub async fn check_latest_releases_with_base(
 fn versions_match(installed: &str, latest_tag: &str) -> bool {
     let a = installed.trim().trim_start_matches('v');
     let b = latest_tag.trim().trim_start_matches('v');
-    a == b || a.starts_with(&format!("{b}-"))
+    a == b
 }
 
 pub async fn install_or_update_component_with_base(
@@ -399,18 +488,25 @@ pub async fn install_or_update_component_with_base(
     api_base_url: Option<&str>,
     allow_local_test_http: bool,
     progress: Option<ProgressCallback>,
+    cancel_token: Option<CancellationToken>,
 ) -> Result<EngineBinaryInfo> {
+    if cancel_token
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        anyhow::bail!("{} cancelled by user", spec.display_name);
+    }
     let base = api_base_url
         .unwrap_or("https://api.github.com")
         .trim_end_matches('/');
     validate_component_url(base, allow_local_test_http)?;
 
     let root = components_root_dir(managed_engines_dir);
-    let staging_root = root.join("staging");
-    if staging_root.exists() {
-        let _ = tokio::fs::remove_dir_all(&staging_root).await;
-    }
+    let staging_root =
+        root.join("staging")
+            .join(format!("{}-{}", spec.id, uuid::Uuid::new_v4().simple()));
     tokio::fs::create_dir_all(&staging_root).await?;
+    let _staging_guard = TempDirGuard(staging_root.clone());
 
     if let Some(ref cb) = progress {
         cb(
@@ -419,23 +515,25 @@ pub async fn install_or_update_component_with_base(
         );
     }
 
-    let mut client_builder = Client::builder()
-        .user_agent("MaskDownloadManager/1.0")
-        .timeout(Duration::from_secs(180));
-    if allow_local_test_http {
-        client_builder = client_builder.no_proxy();
-    }
-    let client = client_builder.build()?;
+    // Use connect + idle read timeouts (no total wall-clock cap) so large archives like
+    // FFmpeg (~115 MB) never get killed mid-download on moderate internet connections.
+    let client = build_component_client(allow_local_test_http, None, 45)?;
 
     let release_url = format!("{base}/repos/{}/releases/latest", spec.github_repo);
-    let release_json: serde_json::Value = client
-        .get(&release_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await
-        .context("Failed to parse GitHub release JSON")?;
+    let release_resp = await_cancellable(
+        client.get(&release_url).send(),
+        cancel_token.as_ref(),
+        spec.display_name,
+    )
+    .await??
+    .error_for_status()?;
+    let release_json: serde_json::Value = await_cancellable(
+        release_resp.json(),
+        cancel_token.as_ref(),
+        spec.display_name,
+    )
+    .await?
+    .context("Failed to parse GitHub release JSON")?;
 
     let selected = select_release_asset(spec.kind, &release_json)?;
     validate_component_url(&selected.download_url, allow_local_test_http)?;
@@ -447,6 +545,8 @@ pub async fn install_or_update_component_with_base(
         selected.checksum_url.as_deref(),
         selected.inline_sha256.as_deref(),
         allow_local_test_http,
+        cancel_token.as_ref(),
+        spec.display_name,
     )
     .await?;
 
@@ -458,6 +558,7 @@ pub async fn install_or_update_component_with_base(
         &expected_sha256,
         progress.as_ref(),
         spec.display_name,
+        cancel_token.as_ref(),
     )
     .await?;
 
@@ -513,10 +614,11 @@ pub async fn install_or_update_component_with_base(
         .to_string_lossy()
         .replace('\\', "/");
     binary_rel_paths.insert(spec.primary_binary.to_string(), primary_rel);
-    binary_hashes.insert(
-        spec.primary_binary.to_string(),
-        sha256_file(&primary_extracted)?,
-    );
+    let hash_path = primary_extracted.clone();
+    let primary_hash = tokio::task::spawn_blocking(move || sha256_file(&hash_path))
+        .await
+        .context("hash task panicked")??;
+    binary_hashes.insert(spec.primary_binary.to_string(), primary_hash);
 
     for &sec_name in spec.secondary_binaries {
         let sec_path = bin_dir.join(sec_name);
@@ -528,7 +630,10 @@ pub async fn install_or_update_component_with_base(
                 bin_dir.display()
             );
         }
-        verify_pe_header(&sec_path)?;
+        let sec_verify = sec_path.clone();
+        tokio::task::spawn_blocking(move || verify_pe_header(&sec_verify))
+            .await
+            .context("PE check task panicked")??;
         let _ = probe_binary_health(&sec_path, spec.version_arg, spec.kind).await?;
         let rel = sec_path
             .strip_prefix(&staged_extract)
@@ -536,7 +641,11 @@ pub async fn install_or_update_component_with_base(
             .to_string_lossy()
             .replace('\\', "/");
         binary_rel_paths.insert(sec_name.to_string(), rel);
-        binary_hashes.insert(sec_name.to_string(), sha256_file(&sec_path)?);
+        let sec_hash_path = sec_path.clone();
+        let sec_hash = tokio::task::spawn_blocking(move || sha256_file(&sec_hash_path))
+            .await
+            .context("hash task panicked")??;
+        binary_hashes.insert(sec_name.to_string(), sec_hash);
     }
 
     let version_id = probed_version
@@ -550,15 +659,32 @@ pub async fn install_or_update_component_with_base(
     tokio::fs::create_dir_all(&versions_dir).await?;
     let target_ver_dir = versions_dir.join(&safe_ver_dir_name);
 
-    if target_ver_dir.exists() {
-        tokio::fs::remove_dir_all(&target_ver_dir).await.with_context(|| {
-            format!(
-                "Cannot replace existing {} version folder (close any running processes using it)",
-                spec.display_name
-            )
-        })?;
+    // Swap version directories safely: move existing dir to `.bak` so a failure
+    // during move_dir_clean restores the working installation instead of wiping it.
+    let backup_dir = versions_dir.join(format!("{safe_ver_dir_name}.replace-bak"));
+    if backup_dir.exists() {
+        let _ = tokio::fs::remove_dir_all(&backup_dir).await;
     }
-    move_dir_clean(&staged_extract, &target_ver_dir).await?;
+    let had_existing = target_ver_dir.exists();
+    if had_existing {
+        tokio::fs::rename(&target_ver_dir, &backup_dir)
+            .await
+            .with_context(|| {
+                format!(
+                    "Cannot replace existing {} version folder (close any running processes using it)",
+                    spec.display_name
+                )
+            })?;
+    }
+    if let Err(err) = move_dir_clean(&staged_extract, &target_ver_dir).await {
+        if had_existing && backup_dir.exists() {
+            let _ = tokio::fs::rename(&backup_dir, &target_ver_dir).await;
+        }
+        return Err(err);
+    }
+    if had_existing && backup_dir.exists() {
+        let _ = tokio::fs::remove_dir_all(&backup_dir).await;
+    }
 
     let existing_manifest = load_manifest(managed_engines_dir, spec);
     let previous_version = existing_manifest.and_then(|old| {
@@ -611,7 +737,14 @@ pub async fn repair_component_with_base(
     api_base_url: Option<&str>,
     allow_local_test_http: bool,
     progress: Option<ProgressCallback>,
+    cancel_token: Option<CancellationToken>,
 ) -> Result<EngineBinaryInfo> {
+    if cancel_token
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        anyhow::bail!("{} cancelled by user", spec.display_name);
+    }
     if let Some(ref cb) = progress {
         cb(
             Some(0.1),
@@ -646,6 +779,7 @@ pub async fn repair_component_with_base(
         api_base_url,
         allow_local_test_http,
         progress,
+        cancel_token,
     )
     .await
 }
@@ -702,11 +836,20 @@ pub async fn rollback_component(
         }
 
         let old_active = mf.active_version.clone();
+        let rolled_size = std::fs::metadata(&primary_path)
+            .ok()
+            .map(|m| m.len())
+            .unwrap_or(0);
         mf.active_version = prev;
         mf.previous_version = versions_dir
             .join(&old_active)
             .exists()
             .then_some(old_active);
+        mf.sha256 = new_hashes
+            .get(spec.primary_binary)
+            .cloned()
+            .unwrap_or_default();
+        mf.size_bytes = rolled_size;
         mf.binary_rel_paths = new_rels;
         mf.binary_hashes = new_hashes;
         mf.installed_at = Utc::now();
@@ -779,29 +922,35 @@ async fn resolve_mandatory_sha256(
     checksum_url: Option<&str>,
     inline_sha256: Option<&str>,
     allow_local_test_http: bool,
+    cancel_token: Option<&CancellationToken>,
+    display_name: &str,
 ) -> Result<String> {
+    // Prefer validated inline SHA-256 (GitHub API `digest` or trusted pin) to avoid
+    // an extra round-trip and format drift in companion `.sha256sum` files (e.g. Deno).
+    if let Some(inline) = inline_sha256
+        && let Some(norm) = normalize_sha256(inline)
+    {
+        return Ok(norm);
+    }
+
     if let Some(c_url) = checksum_url {
         validate_component_url(c_url, allow_local_test_http)?;
-        let sums_text = client
-            .get(c_url)
-            .send()
-            .await
+        let resp = await_cancellable(client.get(c_url).send(), cancel_token, display_name)
+            .await?
             .context("Failed to fetch upstream SHA-256 checksum manifest")?
             .error_for_status()
-            .context("Upstream SHA-256 checksum manifest returned HTTP error")?
-            .text()
-            .await?;
+            .context("Upstream SHA-256 checksum manifest returned HTTP error")?;
+        const MAX_SUMS_BYTES: usize = 1024 * 1024;
+        let bytes = await_cancellable(resp.bytes(), cancel_token, display_name).await??;
+        if bytes.len() > MAX_SUMS_BYTES {
+            anyhow::bail!("Checksum manifest exceeds maximum size limit (1 MiB)");
+        }
+        let sums_text = String::from_utf8_lossy(&bytes);
 
         if let Some(parsed) = parse_sha256_manifest(&sums_text, asset_name) {
             return Ok(parsed);
         }
         anyhow::bail!("SHA-256 manifest did not contain an entry for {asset_name}");
-    }
-
-    if let Some(inline) = inline_sha256
-        && let Some(norm) = normalize_sha256(inline)
-    {
-        return Ok(norm);
     }
 
     anyhow::bail!(
@@ -816,25 +965,50 @@ async fn stream_verified_download(
     expected_sha256: &str,
     progress: Option<&ProgressCallback>,
     display_name: &str,
+    cancel_token: Option<&CancellationToken>,
 ) -> Result<()> {
-    let resp = client.get(url).send().await?.error_for_status()?;
+    tracing::info!(component = %display_name, "Starting component download");
+    let resp = await_cancellable(client.get(url).send(), cancel_token, display_name)
+        .await??
+        .error_for_status()?;
     let total_len = resp.content_length();
     let mut stream = resp.bytes_stream();
-    let mut file = tokio::fs::File::create(dest).await?;
+    let raw_file = tokio::fs::File::create(dest).await?;
+    let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, raw_file);
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
+    let mut last_cb = std::time::Instant::now() - Duration::from_secs(1);
 
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        let next_chunk = await_cancellable(stream.next(), cancel_token, display_name).await?;
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
         let chunk = chunk_res?;
         file.write_all(&chunk).await?;
         hasher.update(&chunk);
         downloaded += chunk.len() as u64;
 
-        if let Some(cb) = progress {
-            let frac = total_len
-                .filter(|&t| t > 0)
-                .map(|t| 0.1 + 0.65 * (downloaded as f32 / t as f32).clamp(0.0, 1.0));
-            cb(frac, format!("Downloading {display_name}..."));
+        if let Some(cb) = progress
+            && last_cb.elapsed() >= Duration::from_millis(150)
+        {
+            last_cb = std::time::Instant::now();
+            let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+            let (frac, msg) = match total_len.filter(|&t| t > 0) {
+                Some(t) => {
+                    let tot_mb = t as f64 / (1024.0 * 1024.0);
+                    let pct = (downloaded as f32 / t as f32).clamp(0.0, 1.0);
+                    (
+                        Some(0.1 + 0.65 * pct),
+                        format!("Downloading {display_name} ({dl_mb:.1} / {tot_mb:.1} MB)..."),
+                    )
+                }
+                None => (
+                    None,
+                    format!("Downloading {display_name} ({dl_mb:.1} MB)..."),
+                ),
+            };
+            cb(frac, msg);
         }
     }
     file.flush().await?;
@@ -847,6 +1021,7 @@ async fn stream_verified_download(
             "SHA-256 verification failed for {display_name}: expected {expected_sha256}, got {actual}"
         );
     }
+    tracing::info!(component = %display_name, bytes = downloaded, "Component download verified");
     Ok(())
 }
 
@@ -890,20 +1065,11 @@ fn prune_old_versions(versions_dir: &Path, active: &str, previous: Option<&str>)
 }
 
 fn sanitize_version_dir_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('.').trim();
-    if trimmed.is_empty() {
+    let cleaned = crate::security::sanitize_filename(raw);
+    if cleaned.is_empty() || cleaned == "download.bin" {
         "latest".to_string()
     } else {
-        trimmed.to_string()
+        cleaned
     }
 }
 

@@ -101,4 +101,8 @@ pub struct ScheduleRule {
     pub last_run_at: Option<DateTime<Utc>>,
     pub next_run_at: Option<DateTime<Utc>>,
     pub active_until: Option<DateTime<Utc>>,
+    /// Fixed weekday (`0` = Monday .. `6` = Sunday) for `ScheduleRepeat::Weekly` rules
+    /// so missed runs never drift the scheduled day.
+    #[serde(default)]
+    pub weekly_weekday: Option<u8>,
 }

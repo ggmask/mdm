@@ -2,8 +2,8 @@ use egui::{RichText, Ui, vec2};
 use mdm_models::{DownloadEngineKind, DownloadState, FileCategory};
 
 use crate::components::{
-    TaskRowOpts, UiCommand, empty_state_with_logo, pill_filter_button, primary_icon_button,
-    secondary_icon_button, status_badge, task_row_card,
+    TaskRowOpts, UiCommand, danger_icon_button, empty_state_with_logo, pill_filter_button,
+    primary_icon_button, secondary_icon_button, status_badge, task_row_card,
 };
 use crate::icons::{Icon, IconName};
 use crate::pages::PageRenderCtx;
@@ -131,6 +131,17 @@ pub fn render_downloads_list(
                 commands.push(UiCommand::ClearFailedAndCancelled);
             }
             if scope == ListScope::All {
+                let has_active_or_queued = snap.tasks.iter().any(|t| {
+                    t.status.is_active()
+                        || matches!(t.status, DownloadState::Queued | DownloadState::Pending)
+                });
+                if has_active_or_queued
+                    && danger_icon_button(ui, palette, IconName::X, "Cancel All")
+                        .on_hover_text("Cancel all active and queued downloads (keeps paused items)")
+                        .clicked()
+                {
+                    commands.push(UiCommand::CancelAllActive);
+                }
                 if secondary_icon_button(ui, palette, IconName::Pause, "Pause All").clicked() {
                     commands.push(UiCommand::PauseAll);
                 }

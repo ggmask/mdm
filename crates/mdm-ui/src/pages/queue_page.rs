@@ -1,10 +1,10 @@
 use egui::{RichText, Ui};
 use mdm_core::ManagerSnapshot;
-use mdm_models::{Priority, QueueConfig, QueueKind, QueueRunState};
+use mdm_models::{DownloadState, Priority, QueueConfig, QueueKind, QueueRunState};
 
 use crate::components::{
-    UiCommand, icon_action_button, primary_icon_button, secondary_icon_button, section_card,
-    status_badge,
+    UiCommand, danger_icon_button, icon_action_button, primary_icon_button, secondary_icon_button,
+    section_card, status_badge,
 };
 use crate::icons::IconName;
 use crate::theme::MdmPalette;
@@ -45,24 +45,21 @@ pub fn render_queue_page(
 
         ui.horizontal_wrapped(|ui| {
             ui.label("Max General:");
-            changed |= ui
-                .add(egui::DragValue::new(&mut cfg.max_simultaneous_general).range(1..=20))
-                .changed();
+            let r1 = ui.add(egui::DragValue::new(&mut cfg.max_simultaneous_general).range(1..=20));
+            changed |= r1.drag_stopped() || r1.lost_focus();
             ui.separator();
             ui.label("Max Video:");
-            changed |= ui
-                .add(egui::DragValue::new(&mut cfg.max_simultaneous_video).range(1..=10))
-                .changed();
+            let r2 = ui.add(egui::DragValue::new(&mut cfg.max_simultaneous_video).range(1..=10));
+            changed |= r2.drag_stopped() || r2.lost_focus();
             ui.separator();
             ui.label("Max Torrents:");
-            changed |= ui
-                .add(egui::DragValue::new(&mut cfg.max_simultaneous_torrent).range(1..=15))
-                .changed();
+            let r3 = ui.add(egui::DragValue::new(&mut cfg.max_simultaneous_torrent).range(1..=15));
+            changed |= r3.drag_stopped() || r3.lost_focus();
             ui.separator();
             ui.label("Max Connections:");
-            changed |= ui
-                .add(egui::DragValue::new(&mut cfg.max_concurrent_connections).range(1..=128))
-                .changed();
+            let r4 =
+                ui.add(egui::DragValue::new(&mut cfg.max_concurrent_connections).range(1..=128));
+            changed |= r4.drag_stopped() || r4.lost_focus();
             ui.separator();
             changed |= ui
                 .checkbox(&mut cfg.auto_start_next, "Auto-start next")
@@ -96,6 +93,24 @@ pub fn render_queue_page(
             if secondary_icon_button(ui, palette, IconName::X, "Stop Queue").clicked() {
                 action = QueuePageAction::SetQueueState(*selected_kind, QueueRunState::Stopped);
             }
+            let has_active_in_queue = snap.queue_items.iter().any(|item| {
+                item.queue_kind == *selected_kind
+                    && snap.tasks.iter().any(|t| {
+                        t.id == item.task_id
+                            && (t.status.is_active()
+                                || matches!(
+                                    t.status,
+                                    DownloadState::Queued | DownloadState::Pending
+                                ))
+                    })
+            });
+            if has_active_in_queue
+                && danger_icon_button(ui, palette, IconName::X, "Cancel Active")
+                    .on_hover_text("Cancel all active and queued items in this queue")
+                    .clicked()
+            {
+                commands.push(UiCommand::CancelQueueActive(*selected_kind));
+            }
             if secondary_icon_button(ui, palette, IconName::Pause, "Pause Queue").clicked() {
                 action = QueuePageAction::SetQueueState(*selected_kind, QueueRunState::Paused);
             }
@@ -117,9 +132,11 @@ pub fn render_queue_page(
             ui.label(RichText::new("No items in this queue.").color(palette.text_muted));
         });
     } else {
+        let task_map: std::collections::HashMap<&str, _> =
+            snap.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
         egui::ScrollArea::vertical().show(ui, |ui| {
             for item in items {
-                let task_opt = snap.tasks.iter().find(|t| t.id == item.task_id);
+                let task_opt = task_map.get(item.task_id.as_str()).copied();
                 let title = task_opt.map(|t| t.name.as_str()).unwrap_or(&item.task_id);
                 let status_str = task_opt.map(|t| t.status.label()).unwrap_or("Unknown");
                 section_card(ui, palette, |ui| {
@@ -166,7 +183,7 @@ pub fn render_queue_page(
                             {
                                 action = QueuePageAction::MoveUp(item.task_id.clone());
                             }
-                            egui::ComboBox::from_id_salt(format!("q_prio_{}", item.task_id))
+                            egui::ComboBox::from_id_salt(("q_prio", item.task_id.as_str()))
                                 .selected_text(item.priority.label())
                                 .show_ui(ui, |ui| {
                                     for p in [

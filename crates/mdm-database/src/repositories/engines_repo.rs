@@ -1,11 +1,12 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
 use mdm_models::{
     ComponentInstallSource, ComponentLifecycleState, EngineBinaryInfo, ManagedEngineKind,
 };
 use rusqlite::{Connection, params};
+
+use crate::repositories::helpers::{format_dt, i64_to_u64, parse_opt_dt, u64_to_i64};
 
 pub fn upsert_engine_info(conn: &Connection, info: &EngineBinaryInfo) -> Result<()> {
     conn.execute(
@@ -34,17 +35,21 @@ pub fn upsert_engine_info(conn: &Connection, info: &EngineBinaryInfo) -> Result<
             info.kind.as_str(),
             if info.installed { 1_i64 } else { 0_i64 },
             if info.healthy { 1_i64 } else { 0_i64 },
-            info.path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            info.path.as_ref().map(|p| p.to_string_lossy()),
             info.version,
             info.latest_version,
-            info.last_checked.map(|dt| dt.to_rfc3339()),
+            info.last_checked.map(format_dt),
             info.error,
             info.install_source.as_str(),
             info.previous_version,
             info.sha256,
-            info.size_bytes.map(|s| s as i64),
-            info.installed_at.map(|dt| dt.to_rfc3339()),
-            if info.secondary_binaries_ok { 1_i64 } else { 0_i64 },
+            info.size_bytes.map(u64_to_i64),
+            info.installed_at.map(format_dt),
+            if info.secondary_binaries_ok {
+                1_i64
+            } else {
+                0_i64
+            },
             info.secondary_status,
         ],
     )?;
@@ -61,78 +66,36 @@ pub fn list_engine_info(conn: &Connection) -> Result<Vec<EngineBinaryInfo>> {
     )?;
     let rows = stmt.query_map([], |row| {
         let kind_str: String = row.get(0)?;
-        let kind = ManagedEngineKind::from_str_lossy(&kind_str);
-        let installed = row.get::<_, i64>(1)? != 0;
-        let healthy = row.get::<_, i64>(2)? != 0;
-        let path_str: Option<String> = row.get(3)?;
-        let version: Option<String> = row.get(4)?;
-        let latest_version: Option<String> = row.get(5)?;
-        let last_checked_str: Option<String> = row.get(6)?;
-        let last_checked = last_checked_str.and_then(|s| {
-            DateTime::parse_from_rfc3339(&s)
-                .ok()
-                .map(|dt| dt.with_timezone(&Utc))
-        });
-        let error: Option<String> = row.get(7)?;
         let source_str: String = row.get(8)?;
-        let install_source = ComponentInstallSource::from_str_lossy(&source_str);
-        let previous_version: Option<String> = row.get(9)?;
-        let sha256: Option<String> = row.get(10)?;
+        let path_str: Option<String> = row.get(3)?;
         let size_bytes: Option<i64> = row.get(11)?;
-        let installed_at_str: Option<String> = row.get(12)?;
-        let installed_at = installed_at_str.and_then(|s| {
-            DateTime::parse_from_rfc3339(&s)
-                .ok()
-                .map(|dt| dt.with_timezone(&Utc))
-        });
-        let secondary_binaries_ok = row.get::<_, i64>(13)? != 0;
-        let secondary_status: Option<String> = row.get(14)?;
 
-        let update_available = match (&version, &latest_version) {
-            (Some(v), Some(l)) => v != l && !l.is_empty(),
-            _ => false,
-        };
-        let lifecycle = if !installed {
-            ComponentLifecycleState::NotInstalled
-        } else if !healthy || !secondary_binaries_ok {
-            ComponentLifecycleState::Corrupted
-        } else if update_available {
-            ComponentLifecycleState::Outdated
-        } else if matches!(
-            install_source,
-            ComponentInstallSource::CustomOverride
-                | ComponentInstallSource::SystemPath
-                | ComponentInstallSource::WinGet
-        ) {
-            ComponentLifecycleState::ExternalOverride
-        } else {
-            ComponentLifecycleState::Installed
-        };
-
-        Ok(EngineBinaryInfo {
-            kind,
-            installed,
-            healthy,
+        let mut info = EngineBinaryInfo {
+            kind: ManagedEngineKind::from_str_lossy(&kind_str),
+            installed: row.get::<_, i64>(1)? != 0,
+            healthy: row.get::<_, i64>(2)? != 0,
             path: path_str.map(PathBuf::from),
-            version,
-            latest_version,
-            update_available,
-            last_checked,
-            error,
-            previous_version,
-            install_source,
-            lifecycle,
-            sha256,
-            size_bytes: size_bytes.map(|v| v.max(0) as u64),
-            installed_at,
-            secondary_binaries_ok,
-            secondary_status,
+            version: row.get(4)?,
+            latest_version: row.get(5)?,
+            update_available: false,
+            last_checked: parse_opt_dt(row.get(6)?, 6)?,
+            error: row.get(7)?,
+            previous_version: row.get(9)?,
+            install_source: ComponentInstallSource::from_str_lossy(&source_str),
+            lifecycle: ComponentLifecycleState::NotInstalled,
+            sha256: row.get(10)?,
+            size_bytes: size_bytes.map(i64_to_u64),
+            installed_at: parse_opt_dt(row.get(12)?, 12)?,
+            secondary_binaries_ok: row.get::<_, i64>(13)? != 0,
+            secondary_status: row.get(14)?,
             license: String::new(),
             upstream_url: String::new(),
             required_by: Vec::new(),
             active_op: None,
             op_progress: None,
-        })
+        };
+        info.refresh_lifecycle();
+        Ok(info)
     })?;
     let mut out = Vec::new();
     for row in rows {

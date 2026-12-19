@@ -96,7 +96,7 @@ impl YtDlpEngine {
             cmd.arg("--no-playlist");
         }
 
-        if let Some(deno_path) = cfg.deno_path.clone().or_else(find_deno_binary) {
+        if let Some(deno_path) = cfg.deno_path.clone().or_else(discover_deno_binary) {
             cmd.arg("--js-runtimes")
                 .arg(format!("deno:{}", deno_path.display()));
         }
@@ -188,7 +188,9 @@ impl YtDlpEngine {
 
         {
             let mut active = self.active.lock().await;
-            active.insert(task_id.clone(), handle.clone());
+            if let Some(prev) = active.insert(task_id.clone(), handle.clone()) {
+                prev.lock().await.cancel_token.cancel();
+            }
         }
 
         let active_map = self.active.clone();
@@ -234,10 +236,21 @@ impl YtDlpEngine {
                     }
                 }
                 Err(err) => {
-                    let _ = tx.send(EngineUpdate::Failed {
-                        task_id,
-                        error: err,
-                    });
+                    if cancel_token.is_cancelled() {
+                        if delete_parts {
+                            let _ = tx.send(EngineUpdate::Cancelled { task_id });
+                        } else {
+                            let _ = tx.send(EngineUpdate::StateChanged {
+                                task_id,
+                                state: DownloadState::Paused,
+                            });
+                        }
+                    } else {
+                        let _ = tx.send(EngineUpdate::Failed {
+                            task_id,
+                            error: err,
+                        });
+                    }
                 }
             }
         });
@@ -308,14 +321,12 @@ async fn run_ytdlp_process(
     handle: Arc<Mutex<ActiveVideoProcess>>,
     tx: EngineUpdateTx,
 ) -> Result<Option<PathBuf>, StructuredError> {
+    crate::security::validate_url(&task.url, false, false)?;
     tokio::fs::create_dir_all(&task.save_dir)
         .await
         .map_err(|e| StructuredError::permission_denied(e.to_string()))?;
 
-    let mut cmd = Command::new(&ytdlp_bin);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.kill_on_drop(true);
+    let mut cmd = crate::process::silent_command(&ytdlp_bin);
 
     cmd.arg("--newline")
         .arg("--progress")
@@ -339,7 +350,7 @@ async fn run_ytdlp_process(
         .arg("--print")
         .arg("after_move:MDM_FINAL:%(filepath)s");
 
-    if let Some(deno_path) = cfg.deno_path.clone().or_else(find_deno_binary) {
+    if let Some(deno_path) = cfg.deno_path.clone().or_else(discover_deno_binary) {
         cmd.arg("--js-runtimes")
             .arg(format!("deno:{}", deno_path.display()));
     }
@@ -440,6 +451,11 @@ async fn run_ytdlp_process(
         cmd.arg("--cookies").arg(cfile);
     }
     for (k, v) in &meta.custom_headers {
+        if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+            return Err(StructuredError::invalid_url(
+                "Custom HTTP header contains invalid newline characters.",
+            ));
+        }
         cmd.arg("--add-header").arg(format!("{k}:{v}"));
     }
 
@@ -477,7 +493,9 @@ async fn run_ytdlp_process(
     } else if fallback_stem == "video_download" {
         task.save_dir.join("%(title).180B.%(ext)s")
     } else {
-        task.save_dir.join(format!("{target_stem}.%(ext)s"))
+        // Escape literal `%` so titles like "100% Rust" are not parsed as yt-dlp template fields.
+        let escaped_stem = target_stem.replace('%', "%%");
+        task.save_dir.join(format!("{escaped_stem}.%(ext)s"))
     };
     cmd.arg("-o").arg(&out_template);
     cmd.arg("--").arg(&task.url);
@@ -512,7 +530,7 @@ async fn run_ytdlp_process(
 
     let mut stderr_lines = Vec::new();
     let stderr_handle = tokio::spawn(async move {
-        let mut lines = Vec::new();
+        let mut lines = std::collections::VecDeque::with_capacity(200);
         if let Some(err_stream) = stderr {
             let mut reader = BufReader::new(err_stream);
             let mut buf = Vec::new();
@@ -524,17 +542,21 @@ async fn run_ytdlp_process(
                         let s = String::from_utf8_lossy(&buf);
                         let trimmed = s.trim_end_matches(['\r', '\n']);
                         if !trimmed.is_empty() {
-                            lines.push(trimmed.to_string());
+                            if lines.len() >= 200 {
+                                lines.pop_front();
+                            }
+                            lines.push_back(trimmed.to_string());
                         }
                     }
                 }
             }
         }
-        lines
+        lines.into_iter().collect::<Vec<_>>()
     });
 
     let mut detected_final_path: Option<PathBuf> = None;
     let mut downloading_emitted = false;
+    let mut last_progress_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
 
     if let Some(out_stream) = stdout {
         let mut reader = BufReader::new(out_stream);
@@ -576,16 +598,23 @@ async fn run_ytdlp_process(
                             state: DownloadState::Downloading,
                         });
                     }
-                    let _ = tx.send(EngineUpdate::Progress {
-                        task_id: task.id.clone(),
-                        downloaded_size: prog.downloaded_bytes,
-                        total_size: prog.total_bytes,
-                        speed_bps: prog.speed_bps,
-                        upload_speed_bps: 0,
-                        uploaded_size: 0,
-                        eta_seconds: prog.eta_secs,
-                        connections: 1,
-                    });
+                    if last_progress_emit.elapsed() >= std::time::Duration::from_millis(120)
+                        || prog
+                            .total_bytes
+                            .is_some_and(|t| t > 0 && prog.downloaded_bytes >= t)
+                    {
+                        last_progress_emit = std::time::Instant::now();
+                        let _ = tx.send(EngineUpdate::Progress {
+                            task_id: task.id.clone(),
+                            downloaded_size: prog.downloaded_bytes,
+                            total_size: prog.total_bytes,
+                            speed_bps: prog.speed_bps,
+                            upload_speed_bps: 0,
+                            uploaded_size: 0,
+                            eta_seconds: prog.eta_secs,
+                            connections: 1,
+                        });
+                    }
                 } else if let Some(final_str) = line.strip_prefix("MDM_FINAL:") {
                     let p = PathBuf::from(final_str.trim());
                     if p.exists() {
@@ -678,23 +707,28 @@ async fn run_ytdlp_process(
 async fn terminate_process_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
     #[cfg(windows)]
     if let Some(p) = pid {
-        let mut kill_cmd = Command::new("taskkill");
-        kill_cmd.creation_flags(CREATE_NO_WINDOW);
-        let _ = kill_cmd
-            .args(["/PID", &p.to_string(), "/T", "/F"])
-            .output()
-            .await;
+        let mut kill_cmd = crate::process::silent_command("taskkill");
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            kill_cmd.args(["/PID", &p.to_string(), "/T", "/F"]).output(),
+        )
+        .await;
     }
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
 
 async fn cleanup_part_files(dir: &Path, stem: &str, is_multi_playlist: bool) {
+    // Never delete arbitrary `.part`/`.ytdl` files belonging to unrelated downloads in `dir`.
+    if is_multi_playlist || stem.is_empty() {
+        return;
+    }
+    let prefix_dot = format!("{stem}.");
     if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
         while let Ok(Some(entry)) = rd.next_entry().await {
             let name = entry.file_name().to_string_lossy().to_string();
-            let matches = is_multi_playlist || name.starts_with(stem);
-            if matches && (name.ends_with(".part") || name.ends_with(".ytdl")) {
+            if name.starts_with(&prefix_dot) && (name.ends_with(".part") || name.ends_with(".ytdl"))
+            {
                 let _ = tokio::fs::remove_file(entry.path()).await;
             }
         }
@@ -1073,7 +1107,8 @@ pub fn split_shell_args(raw: &str) -> Vec<String> {
     args
 }
 
-/// Filters out dangerous or template-breaking flags from user-supplied extra `yt-dlp` args.
+/// Filters out dangerous, credential-exposing, or template-breaking flags from
+/// user-supplied extra `yt-dlp` args.
 pub fn sanitize_extra_ytdlp_args(raw_args: &[String]) -> Vec<String> {
     const BLOCKED_FLAGS: &[&str] = &[
         "--exec",
@@ -1085,9 +1120,20 @@ pub fn sanitize_extra_ytdlp_args(raw_args: &[String]) -> Vec<String> {
         "--plugin-dirs",
         "--output",
         "-o",
+        "--paths",
+        "-p",
         "--progress-template",
         "--print",
         "--print-to-file",
+        "--alias",
+        "--netrc-cmd",
+        "--ffmpeg-location",
+        "--postprocessor-args",
+        "--ppa",
+        "--cookies",
+        "--cookies-from-browser",
+        "--download-archive",
+        "--load-info-json",
     ];
     let mut out = Vec::with_capacity(raw_args.len());
     let mut skip_next = false;
@@ -1102,8 +1148,12 @@ pub fn sanitize_extra_ytdlp_args(raw_args: &[String]) -> Vec<String> {
         }
         let lower = trimmed.to_ascii_lowercase();
         let flag_name = lower.split('=').next().unwrap_or(&lower);
-        if BLOCKED_FLAGS.contains(&flag_name) {
-            if !lower.contains('=') {
+        let attached_short =
+            (lower.starts_with("-a") && lower.len() > 2 && !lower.starts_with("--"))
+                || (lower.starts_with("-o") && lower.len() > 2 && !lower.starts_with("--"))
+                || (lower.starts_with("-p") && lower.len() > 2 && !lower.starts_with("--"));
+        if BLOCKED_FLAGS.contains(&flag_name) || attached_short {
+            if !lower.contains('=') && !attached_short {
                 skip_next = true;
             }
             tracing::warn!(flag = %trimmed, "Ignored blocked flag in extra yt-dlp arguments");
@@ -1127,10 +1177,6 @@ fn sanitize_browser_cookie_source(raw: Option<&str>) -> Option<&'static str> {
         "safari" => Some("safari"),
         _ => None,
     }
-}
-
-fn find_deno_binary() -> Option<PathBuf> {
-    discover_deno_binary()
 }
 
 fn discover_deno_binary() -> Option<PathBuf> {
