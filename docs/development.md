@@ -58,10 +58,10 @@ cargo test -p mdm-ui
 ## Building the Release Binary & Installer
 
 ```powershell
-# Run tests + build target\release\mdm.exe
+# Run tests + build target\release\mdm.exe & mdm-portable-v1.0.1.exe
 .\scripts\build.ps1 -Release
 
-# Run tests + build release + compile Windows installer (target\installer\MaskDownloadManager-Setup-1.0.0.exe)
+# Run tests + build release + compile Windows installer (target\installer\mdm-installer-v1.0.1.exe)
 .\scripts\build.ps1 -Release -Installer
 ```
 

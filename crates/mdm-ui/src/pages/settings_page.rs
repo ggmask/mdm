@@ -3,14 +3,14 @@ use std::path::PathBuf;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2};
 use mdm_core::{ManagerSnapshot, protect_secret};
 use mdm_models::{
-    AppSettings, AudioOutputFormat, ComponentInstallSource, ComponentOp, DownloadEngineKind,
-    DuplicatePolicy, FileCategory, ManagedEngineKind, ThemeMode, VideoOutputFormat,
-    VideoQualityPreset,
+    AppSettings, AudioOutputFormat, ComponentInstallSource, ComponentLifecycleState, ComponentOp,
+    DownloadEngineKind, DuplicatePolicy, FileCategory, ManagedEngineKind, ThemeMode,
+    VideoOutputFormat, VideoQualityPreset,
 };
 
 use crate::components::{
-    animated_progress_bar, category_icon, format_bytes, icon_action_button, primary_icon_button,
-    secondary_icon_button, status_badge,
+    animated_progress_bar, category_icon, danger_icon_button, format_bytes, icon_action_button,
+    primary_icon_button, secondary_icon_button, status_badge,
 };
 use crate::icons::{Icon, IconName};
 use crate::theme::{MdmPalette, accent_options};
@@ -19,7 +19,6 @@ use crate::theme::{MdmPalette, accent_options};
 pub enum SettingsSection {
     General,
     Downloads,
-    Categories,
     Video,
     Torrent,
     Network,
@@ -29,31 +28,44 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub fn all() -> &'static [Self] {
+    pub fn preferences() -> &'static [Self] {
         &[
             Self::General,
             Self::Downloads,
-            Self::Categories,
             Self::Video,
             Self::Torrent,
             Self::Network,
             Self::Appearance,
-            Self::Components,
-            Self::Advanced,
         ]
+    }
+
+    pub fn system() -> &'static [Self] {
+        &[Self::Components, Self::Advanced]
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Downloads => "Downloads",
-            Self::Categories => "Categories",
             Self::Video => "Video & Audio",
             Self::Torrent => "Torrents",
-            Self::Network => "Network & Proxy",
+            Self::Network => "Network",
             Self::Appearance => "Appearance",
             Self::Components => "Components",
             Self::Advanced => "Advanced",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::General => "Startup behavior, system tray, notifications, and clipboard watcher",
+            Self::Downloads => "Default folder, category rules, concurrency, and automatic retries",
+            Self::Video => "Default quality, formats, subtitles, and playlist handling",
+            Self::Torrent => "Save folder, speed caps, peer discovery, and seeding defaults",
+            Self::Network => "Global bandwidth limits and HTTP / SOCKS proxy settings",
+            Self::Appearance => "Theme mode, accent color, density, and animations",
+            Self::Components => "Install, update, repair, or manage external download engines",
+            Self::Advanced => "Security, timeouts, backups, diagnostics, and power-user options",
         }
     }
 
@@ -61,7 +73,6 @@ impl SettingsSection {
         match self {
             Self::General => IconName::Settings,
             Self::Downloads => IconName::Download,
-            Self::Categories => IconName::FolderOpen,
             Self::Video => IconName::Video,
             Self::Torrent => IconName::Magnet,
             Self::Network => IconName::Network,
@@ -84,6 +95,8 @@ pub struct SettingsPageState {
     pub torrent_seed_ratio_input: String,
     pub ignored_domains_input: String,
     pub category_exts_inputs: Vec<String>,
+    pub categories_expanded: bool,
+    pub confirm_reset: bool,
     pub dirty: bool,
 }
 
@@ -101,6 +114,8 @@ impl Default for SettingsPageState {
             torrent_seed_ratio_input: "1.0".to_string(),
             ignored_domains_input: String::new(),
             category_exts_inputs: Vec::new(),
+            categories_expanded: false,
+            confirm_reset: false,
             dirty: false,
         }
     }
@@ -152,7 +167,66 @@ impl SettingsPageState {
             .map(|c| c.extensions.join(", "))
             .collect();
         self.proxy_pass_input.clear();
+        self.confirm_reset = false;
         self.dirty = false;
+    }
+
+    fn build_draft_for_save(&self) -> Result<AppSettings, String> {
+        let mut draft = self
+            .draft
+            .clone()
+            .ok_or_else(|| "No settings draft loaded".to_string())?;
+
+        let dl_kb = self.global_dl_kb.trim().parse::<u64>().unwrap_or(0);
+        let ul_kb = self.global_ul_kb.trim().parse::<u64>().unwrap_or(0);
+        draft.network.global_download_limit_bps = (dl_kb > 0).then_some(dl_kb.saturating_mul(1024));
+        draft.network.global_upload_limit_bps = (ul_kb > 0).then_some(ul_kb.saturating_mul(1024));
+
+        let t_dl_kb = self.torrent_dl_kb.trim().parse::<u64>().unwrap_or(0);
+        let t_ul_kb = self.torrent_ul_kb.trim().parse::<u64>().unwrap_or(0);
+        draft.torrent.global_download_limit_bps =
+            (t_dl_kb > 0).then_some(t_dl_kb.saturating_mul(1024));
+        draft.torrent.global_upload_limit_bps =
+            (t_ul_kb > 0).then_some(t_ul_kb.saturating_mul(1024));
+
+        let ratio = self
+            .torrent_seed_ratio_input
+            .trim()
+            .parse::<f64>()
+            .unwrap_or(0.0);
+        draft.torrent.default_seed_ratio = (ratio.is_finite() && ratio > 0.0).then_some(ratio);
+
+        if !self.proxy_pass_input.is_empty() {
+            match protect_secret(&self.proxy_pass_input) {
+                Ok(enc) => draft.network.proxy_password_protected = Some(enc),
+                Err(e) => return Err(format!("Failed to encrypt proxy password: {e}")),
+            }
+        }
+
+        draft.clipboard.ignored_domains = self
+            .ignored_domains_input
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        for (rule, raw_exts) in draft
+            .categories
+            .iter_mut()
+            .zip(self.category_exts_inputs.iter())
+        {
+            rule.extensions = raw_exts
+                .split(',')
+                .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .collect();
+        }
+
+        // Keep retry count consistent across HTTP and download manager layers.
+        draft.network.retry_count = draft.downloads.max_retries;
+        // Interface is English (US) only.
+        draft.general.language = "en-US".to_string();
+        Ok(draft)
     }
 }
 
@@ -183,81 +257,42 @@ pub fn render_settings_page(
 ) -> SettingsPageAction {
     state.sync_from_snapshot(&snap.settings);
     let mut action = SettingsPageAction::None;
+    let mut save_error: Option<String> = None;
 
-    // Header
+    let missing_components = snap
+        .engines
+        .iter()
+        .filter(|e| !e.healthy || !e.secondary_binaries_ok)
+        .count();
+
+    // Top Header Bar
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(
-                RichText::new("Settings & Preferences")
+                RichText::new("Settings")
                     .size(22.0)
                     .strong()
                     .color(palette.text_primary),
             );
             ui.label(
-                RichText::new("Configure behavior, download queues, file categories, engines, network, and appearance")
+                RichText::new("Manage how Mask Download Manager behaves, downloads, and looks")
                     .size(12.5)
                     .color(palette.text_muted),
             );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if primary_icon_button(ui, palette, IconName::Save, "Save Settings").clicked()
-                && let Some(mut draft) = state.draft.clone()
-            {
-                let dl_kb = state.global_dl_kb.trim().parse::<u64>().unwrap_or(0);
-                let ul_kb = state.global_ul_kb.trim().parse::<u64>().unwrap_or(0);
-                draft.network.global_download_limit_bps =
-                    (dl_kb > 0).then_some(dl_kb.saturating_mul(1024));
-                draft.network.global_upload_limit_bps =
-                    (ul_kb > 0).then_some(ul_kb.saturating_mul(1024));
-
-                let t_dl_kb = state.torrent_dl_kb.trim().parse::<u64>().unwrap_or(0);
-                let t_ul_kb = state.torrent_ul_kb.trim().parse::<u64>().unwrap_or(0);
-                draft.torrent.global_download_limit_bps =
-                    (t_dl_kb > 0).then_some(t_dl_kb.saturating_mul(1024));
-                draft.torrent.global_upload_limit_bps =
-                    (t_ul_kb > 0).then_some(t_ul_kb.saturating_mul(1024));
-
-                let ratio = state
-                    .torrent_seed_ratio_input
-                    .trim()
-                    .parse::<f64>()
-                    .unwrap_or(0.0);
-                draft.torrent.default_seed_ratio =
-                    (ratio.is_finite() && ratio > 0.0).then_some(ratio);
-
-                let mut secret_err = None;
-                if !state.proxy_pass_input.is_empty() {
-                    match protect_secret(&state.proxy_pass_input) {
-                        Ok(enc) => draft.network.proxy_password_protected = Some(enc),
-                        Err(e) => secret_err = Some(e.to_string()),
+            let save_resp = ui
+                .add_enabled_ui(state.dirty, |ui| {
+                    primary_icon_button(ui, palette, IconName::Save, "Save Changes")
+                })
+                .inner;
+            if save_resp.clicked() {
+                match state.build_draft_for_save() {
+                    Ok(draft) => {
+                        // Keep `state.dirty = true` until `AsyncResult::SettingsSaved` confirms persistence.
+                        action = SettingsPageAction::Save(Box::new(draft));
                     }
-                }
-
-                draft.clipboard.ignored_domains = state
-                    .ignored_domains_input
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-
-                for (rule, raw_exts) in draft
-                    .categories
-                    .iter_mut()
-                    .zip(state.category_exts_inputs.iter())
-                {
-                    rule.extensions = raw_exts
-                        .split(',')
-                        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
-                        .filter(|e| !e.is_empty())
-                        .collect();
-                }
-
-                if let Some(err_msg) = secret_err {
-                    ui.colored_label(palette.danger, format!("Failed to encrypt proxy password: {err_msg}"));
-                } else {
-                    // Keep `state.dirty = true` until `AsyncResult::SettingsSaved` confirms persistence.
-                    draft.general.language = "en-US".to_string();
-                    action = SettingsPageAction::Save(Box::new(draft));
+                    Err(msg) => save_error = Some(msg),
                 }
             }
 
@@ -266,16 +301,15 @@ pub fn render_settings_page(
                     state.load_from(&snap.settings);
                     return;
                 }
-                ui.horizontal(|ui| {
-                    Icon::new(IconName::TriangleAlert)
-                        .size(14.0)
-                        .color(palette.warning)
-                        .paint(ui);
-                    status_badge(ui, "Unsaved changes", palette.warning);
-                });
+                status_badge(ui, "Unsaved changes", palette.warning);
             }
         });
     });
+
+    if let Some(err) = save_error {
+        ui.add_space(4.0);
+        ui.label(RichText::new(err).size(12.0).color(palette.danger));
+    }
 
     ui.add_space(12.0);
 
@@ -284,17 +318,17 @@ pub fn render_settings_page(
         return action;
     };
 
-    // Modern 2-Column Layout: Left Section Rail + Right Scrollable Settings Cards
+    // Two-column layout: grouped left navigation rail + clean scrollable content area.
     let avail = ui.available_rect_before_wrap();
     let total_h = avail.height().max(260.0);
-    let rail_w = 184.0_f32;
-    let gap = 14.0_f32;
+    let rail_w = 196.0_f32;
+    let gap = 16.0_f32;
     let left_rect = egui::Rect::from_min_size(avail.min, vec2(rail_w, total_h));
     let right_min_x = (avail.min.x + rail_w + gap).min(avail.max.x);
     let right_rect = egui::Rect::from_min_max(egui::pos2(right_min_x, avail.min.y), avail.max);
     ui.allocate_rect(avail, egui::Sense::hover());
 
-    // Left Section Rail
+    // Left Navigation Rail
     let mut left_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(left_rect)
@@ -304,50 +338,35 @@ pub fn render_settings_page(
         .fill(palette.bg_card)
         .stroke(Stroke::new(1.0, palette.border))
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(8))
+        .inner_margin(Margin::same(10))
         .show(&mut left_ui, |ui| {
-            ui.set_width(rail_w - 16.0);
+            ui.set_width(rail_w - 20.0);
             egui::ScrollArea::vertical()
                 .id_salt("settings_rail_scroll")
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    for &sec in SettingsSection::all() {
-                        let selected = state.section == sec;
-                        let fill = if selected {
-                            palette.accent_soft
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let fg = if selected {
-                            palette.accent
-                        } else {
-                            palette.text_secondary
-                        };
-                        let resp = Frame::new()
-                            .fill(fill)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    Icon::new(sec.icon()).size(16.0).color(fg).paint(ui);
-                                    ui.add_space(4.0);
-                                    ui.label(RichText::new(sec.label()).size(13.0).color(fg));
-                                });
-                            })
-                            .response
-                            .interact(egui::Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if resp.clicked() {
+                    rail_group_label(ui, palette, "PREFERENCES");
+                    for &sec in SettingsSection::preferences() {
+                        if rail_item(ui, palette, sec, state.section == sec, None) {
                             state.section = sec;
+                            state.confirm_reset = false;
                         }
-                        ui.add_space(2.0);
+                    }
+
+                    ui.add_space(10.0);
+                    rail_group_label(ui, palette, "SYSTEM");
+                    for &sec in SettingsSection::system() {
+                        let badge = (sec == SettingsSection::Components && missing_components > 0)
+                            .then_some(missing_components);
+                        if rail_item(ui, palette, sec, state.section == sec, badge) {
+                            state.section = sec;
+                            state.confirm_reset = false;
+                        }
                     }
                 });
         });
 
-    // Right Content Area
+    // Right Scrollable Content Pane
     let mut right_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(right_rect)
@@ -357,153 +376,246 @@ pub fn render_settings_page(
         .id_salt("settings_content_scroll")
         .auto_shrink([false, false])
         .show(&mut right_ui, |ui| {
-            let content_w = ui.available_width().max(260.0);
+            let content_w = ui.available_width().clamp(280.0, 860.0);
             ui.set_width(content_w);
+
+            // Section Title Banner
+            ui.horizontal(|ui| {
+                Icon::new(state.section.icon())
+                    .size(18.0)
+                    .color(palette.accent)
+                    .paint(ui);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(state.section.label())
+                            .size(16.5)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(state.section.subtitle())
+                            .size(12.0)
+                            .color(palette.text_muted),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+
             match state.section {
-                        SettingsSection::General => {
-                            settings_group_card(
+                SettingsSection::General => {
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::Settings,
+                        "Startup & Window",
+                        "Control how MDM launches, closes, and notifies you",
+                        |ui| {
+                            state.dirty |= toggle_row(
                                 ui,
                                 palette,
-                                IconName::Settings,
-                                "Startup & Window Behavior",
-                                "Control Windows integration, launch state, confirmations, and storage",
-                                |ui| {
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Start automatically with Windows",
-                                        "Register MDM to launch at user sign-in",
-                                        &mut s.general.start_with_windows,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Start minimized",
-                                        "Launch directly to the Windows system tray",
-                                        &mut s.general.start_minimized,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Minimize to tray on close",
-                                        "Keep downloads running in the background when closing the window",
-                                        &mut s.general.minimize_to_tray,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Confirm before starting downloads",
-                                        "Review destination and settings before queuing",
-                                        &mut s.general.confirm_before_download,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Confirm exit with active downloads",
-                                        "Prompt when closing while transfers are active",
-                                        &mut s.general.confirm_before_exit_with_active,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Desktop & in-app notifications",
-                                        "Show completion and error toasts",
-                                        &mut s.general.notifications_enabled,
-                                    );
-                                    // Interface is English (US) only.
-                                    state.dirty |= path_row(
-                                        ui,
-                                        palette,
-                                        "Default download folder",
-                                        &mut s.general.default_download_dir,
-                                    );
-                                },
+                                "Start with Windows",
+                                "Launch MDM automatically when you sign in",
+                                &mut s.general.start_with_windows,
                             );
-
-                            ui.add_space(10.0);
-
-                            settings_group_card(
+                            state.dirty |= toggle_row(
                                 ui,
                                 palette,
-                                IconName::Clipboard,
-                                "Clipboard Monitoring",
-                                "Detect copied URLs and magnet links automatically",
-                                |ui| {
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Monitor clipboard for URLs",
-                                        "Watch for HTTP, video, and magnet links copied to clipboard",
-                                        &mut s.clipboard.enabled,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Ask before downloading",
-                                        "Show a confirmation popup instead of silent auto-add",
-                                        &mut s.clipboard.ask_before_downloading,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Auto-add direct file links",
-                                        "Queue direct binary URLs without opening the modal",
-                                        &mut s.clipboard.auto_add_direct_links,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Ignore duplicate URLs",
-                                        "Skip links that already exist in your download list",
-                                        &mut s.clipboard.ignore_duplicate_urls,
-                                    );
-                                    setting_row(ui, palette, "Ignored domains (comma-separated)", |ui| {
+                                "Start minimized to tray",
+                                "Keep the main window hidden on startup",
+                                &mut s.general.start_minimized,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Minimize to tray when closing",
+                                "Keep downloads running in the background",
+                                &mut s.general.minimize_to_tray,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Desktop notifications",
+                                "Show alerts when downloads finish or fail",
+                                &mut s.general.notifications_enabled,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Warn before exiting active transfers",
+                                "Ask for confirmation if downloads are still running",
+                                &mut s.general.confirm_before_exit_with_active,
+                            );
+                        },
+                    );
+
+                    ui.add_space(10.0);
+
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::Clipboard,
+                        "Clipboard Catcher",
+                        "Detect download links automatically when copied",
+                        |ui| {
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Monitor clipboard for links",
+                                "Watch for HTTP, video, and magnet URLs",
+                                &mut s.clipboard.enabled,
+                            );
+                            if s.clipboard.enabled {
+                                ui.add_space(2.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                state.dirty |= toggle_row(
+                                    ui,
+                                    palette,
+                                    "Ask before adding",
+                                    "Show a confirmation prompt instead of starting silently",
+                                    &mut s.clipboard.ask_before_downloading,
+                                );
+                                state.dirty |= toggle_row(
+                                    ui,
+                                    palette,
+                                    "Auto-add direct file links",
+                                    "Queue recognized binary links without opening the dialog",
+                                    &mut s.clipboard.auto_add_direct_links,
+                                );
+                                state.dirty |= toggle_row(
+                                    ui,
+                                    palette,
+                                    "Skip duplicate URLs",
+                                    "Ignore links already present in your download list",
+                                    &mut s.clipboard.ignore_duplicate_urls,
+                                );
+                                setting_row(
+                                    ui,
+                                    palette,
+                                    "Ignored domains",
+                                    Some("Comma-separated hostnames to never capture"),
+                                    |ui| {
                                         if ui
                                             .add(
                                                 egui::TextEdit::singleline(
                                                     &mut state.ignored_domains_input,
                                                 )
-                                                .desired_width(280.0)
+                                                .desired_width(250.0)
                                                 .hint_text("localhost, 127.0.0.1"),
                                             )
                                             .changed()
                                         {
                                             state.dirty = true;
                                         }
-                                    });
-                                },
-                            );
-                        }
+                                    },
+                                );
+                            }
+                        },
+                    );
+                }
 
-                        SettingsSection::Downloads => {
-                            settings_group_card(
+                SettingsSection::Downloads => {
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::FolderOpen,
+                        "Save Location & Naming",
+                        "Choose where files go and how duplicates are handled",
+                        |ui| {
+                            state.dirty |= path_row(
                                 ui,
                                 palette,
-                                IconName::ListOrdered,
-                                "Concurrency & Connections",
-                                "Tune parallel transfers and multi-segment connections",
+                                "Default download folder",
+                                &mut s.general.default_download_dir,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Auto-sort into category folders",
+                                "Route files into Videos, Music, Archives, Documents, etc.",
+                                &mut s.downloads.auto_categorize,
+                            );
+                            setting_row(ui, palette, "Default category", None, |ui| {
+                                egui::ComboBox::from_id_salt("set_def_cat")
+                                    .selected_text(s.downloads.default_category.label())
+                                    .show_ui(ui, |ui| {
+                                        for &cat in FileCategory::all() {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut s.downloads.default_category,
+                                                    cat,
+                                                    cat.label(),
+                                                )
+                                                .changed()
+                                            {
+                                                state.dirty = true;
+                                            }
+                                        }
+                                    });
+                            });
+                            setting_row(ui, palette, "When a file already exists", None, |ui| {
+                                egui::ComboBox::from_id_salt("set_dup_pol")
+                                    .selected_text(s.downloads.duplicate_policy.label())
+                                    .show_ui(ui, |ui| {
+                                        for p in [
+                                            DuplicatePolicy::AutoRename,
+                                            DuplicatePolicy::Ask,
+                                            DuplicatePolicy::Skip,
+                                            DuplicatePolicy::Overwrite,
+                                        ] {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut s.downloads.duplicate_policy,
+                                                    p,
+                                                    p.label(),
+                                                )
+                                                .changed()
+                                            {
+                                                state.dirty = true;
+                                            }
+                                        }
+                                    });
+                            });
+                        },
+                    );
+
+                    ui.add_space(10.0);
+
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::ListOrdered,
+                        "Concurrency & Speed",
+                        "Balance download speed and simultaneous transfers",
+                        |ui| {
+                            setting_row(
+                                ui,
+                                palette,
+                                "Connections per direct file",
+                                Some("Splits supported files into parallel chunks (1–32)"),
                                 |ui| {
-                                    setting_row(ui, palette, "Default HTTP connections per task", |ui| {
-                                        state.dirty |= ui
-                                            .add(
-                                                egui::DragValue::new(
-                                                    &mut s.downloads.default_connections,
-                                                )
-                                                .range(1..=32),
+                                    state.dirty |= ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut s.downloads.default_connections,
                                             )
-                                            .changed();
-                                    });
-                                    setting_row(ui, palette, "Global max concurrent connections", |ui| {
-                                        state.dirty |= ui
-                                            .add(
-                                                egui::DragValue::new(
-                                                    &mut s.downloads.max_concurrent_connections,
-                                                )
-                                                .range(1..=128),
-                                            )
-                                            .changed();
-                                    });
-                                    setting_row(ui, palette, "Max simultaneous HTTP downloads", |ui| {
+                                            .range(1..=32),
+                                        )
+                                        .changed();
+                                },
+                            );
+                            setting_row(
+                                ui,
+                                palette,
+                                "Simultaneous downloads",
+                                Some("Maximum active tasks per engine"),
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Direct")
+                                                .size(11.5)
+                                                .color(palette.text_muted),
+                                        );
                                         state.dirty |= ui
                                             .add(
                                                 egui::DragValue::new(
@@ -512,8 +624,12 @@ pub fn render_settings_page(
                                                 .range(1..=20),
                                             )
                                             .changed();
-                                    });
-                                    setting_row(ui, palette, "Max simultaneous video downloads", |ui| {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("Video")
+                                                .size(11.5)
+                                                .color(palette.text_muted),
+                                        );
                                         state.dirty |= ui
                                             .add(
                                                 egui::DragValue::new(
@@ -522,8 +638,12 @@ pub fn render_settings_page(
                                                 .range(1..=10),
                                             )
                                             .changed();
-                                    });
-                                    setting_row(ui, palette, "Max simultaneous torrent downloads", |ui| {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("Torrent")
+                                                .size(11.5)
+                                                .color(palette.text_muted),
+                                        );
                                         state.dirty |= ui
                                             .add(
                                                 egui::DragValue::new(
@@ -535,90 +655,45 @@ pub fn render_settings_page(
                                     });
                                 },
                             );
+                        },
+                    );
 
-                            ui.add_space(10.0);
+                    ui.add_space(10.0);
 
-                            settings_group_card(
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::RefreshCw,
+                        "Automatic Retries",
+                        "Recover automatically from temporary connection drops",
+                        |ui| {
+                            state.dirty |= toggle_row(
                                 ui,
                                 palette,
-                                IconName::File,
-                                "Files, Naming & Reliability",
-                                "Configure collision rules, partial extensions, retries, and TLS",
-                                |ui| {
-                                    setting_row(ui, palette, "Default category", |ui| {
-                                        egui::ComboBox::from_id_salt("set_def_cat")
-                                            .selected_text(s.downloads.default_category.label())
-                                            .show_ui(ui, |ui| {
-                                                for &cat in FileCategory::all() {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut s.downloads.default_category,
-                                                            cat,
-                                                            cat.label(),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        state.dirty = true;
-                                                    }
-                                                }
-                                            });
-                                    });
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Auto-categorize downloads",
-                                        "Route completed/queued files into category directories",
-                                        &mut s.downloads.auto_categorize,
-                                    );
-                                    setting_row(ui, palette, "Filename template", |ui| {
+                                "Auto-retry failed downloads",
+                                "Re-try transient HTTP and network errors automatically",
+                                &mut s.downloads.auto_retry,
+                            );
+                            if s.downloads.auto_retry {
+                                setting_row(ui, palette, "Retry policy", None, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Max retries")
+                                                .size(11.5)
+                                                .color(palette.text_muted),
+                                        );
                                         state.dirty |= ui
                                             .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut s.downloads.filename_template,
-                                                )
-                                                .desired_width(220.0)
-                                                .hint_text("{filename}.{ext}"),
+                                                egui::DragValue::new(&mut s.downloads.max_retries)
+                                                    .range(0..=10),
                                             )
                                             .changed();
-                                    });
-                                    setting_row(ui, palette, "Duplicate file handling", |ui| {
-                                        egui::ComboBox::from_id_salt("set_dup_pol")
-                                            .selected_text(s.downloads.duplicate_policy.label())
-                                            .show_ui(ui, |ui| {
-                                                for p in [
-                                                    DuplicatePolicy::AutoRename,
-                                                    DuplicatePolicy::Ask,
-                                                    DuplicatePolicy::Skip,
-                                                    DuplicatePolicy::Overwrite,
-                                                ] {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut s.downloads.duplicate_policy,
-                                                            p,
-                                                            p.label(),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        state.dirty = true;
-                                                    }
-                                                }
-                                            });
-                                    });
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Use .mdm-partial temporary naming",
-                                        "Rename to final filename only after download & checksum finish",
-                                        &mut s.downloads.use_mdm_partial_extension,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Auto-retry transient failures",
-                                        "Automatically retry temporary HTTP/network errors",
-                                        &mut s.downloads.auto_retry,
-                                    );
-                                    setting_row(ui, palette, "Retries & delay", |ui| {
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new("Delay (s)")
+                                                .size(11.5)
+                                                .color(palette.text_muted),
+                                        );
                                         state.dirty |= ui
                                             .add(
                                                 egui::DragValue::new(
@@ -627,337 +702,375 @@ pub fn render_settings_page(
                                                 .range(1..=120),
                                             )
                                             .changed();
-                                        ui.label("Delay (s):");
-                                        ui.add_space(8.0);
-                                        state.dirty |= ui
-                                            .add(
-                                                egui::DragValue::new(
-                                                    &mut s.downloads.max_retries,
-                                                )
-                                                .range(0..=10),
-                                            )
-                                            .changed();
-                                        ui.label("Max retries:");
                                     });
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Enforce TLS certificate verification",
-                                        "Recommended for security; disable only for trusted self-signed hosts",
-                                        &mut s.downloads.verify_tls,
+                                });
+                            }
+                        },
+                    );
+
+                    ui.add_space(10.0);
+
+                    // Collapsible Category Folders & Extensions card (replaces separate noisy tab).
+                    let target_w = ui.available_width().max(260.0);
+                    Frame::new()
+                        .fill(palette.bg_card)
+                        .stroke(Stroke::new(1.0, palette.border))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.set_width((target_w - 34.0).max(220.0));
+                            ui.horizontal(|ui| {
+                                Icon::new(IconName::FolderOpen)
+                                    .size(17.0)
+                                    .color(palette.accent)
+                                    .paint(ui);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Category Folders & File Types")
+                                            .size(14.5)
+                                            .strong()
+                                            .color(palette.text_primary),
                                     );
-                                },
-                            );
-                        }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} categories configured for automatic sorting",
+                                            s.categories.len()
+                                        ))
+                                        .size(11.5)
+                                        .color(palette.text_muted),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let lbl = if state.categories_expanded {
+                                            "Hide"
+                                        } else {
+                                            "Customize"
+                                        };
+                                        let ic = if state.categories_expanded {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronDown
+                                        };
+                                        if secondary_icon_button(ui, palette, ic, lbl).clicked() {
+                                            state.categories_expanded = !state.categories_expanded;
+                                        }
+                                    },
+                                );
+                            });
 
-                        SettingsSection::Categories => {
-                            settings_group_card(
-                                ui,
-                                palette,
-                                IconName::FolderOpen,
-                                "Category Folders & Extension Rules",
-                                "Customize destination folders and file extensions for automatic organization",
-                                |ui| {
-                                    while state.category_exts_inputs.len() < s.categories.len() {
-                                        let idx = state.category_exts_inputs.len();
-                                        state
-                                            .category_exts_inputs
-                                            .push(s.categories[idx].extensions.join(", "));
-                                    }
-
-                                    for (idx, rule) in s.categories.iter_mut().enumerate() {
-                                        let cat_icon = category_icon(
-                                            rule.category,
-                                            if rule.category == FileCategory::Torrents {
-                                                DownloadEngineKind::Torrent
-                                            } else {
-                                                DownloadEngineKind::Http
-                                            },
-                                        );
-                                        Frame::new()
-                                            .fill(palette.bg_input)
-                                            .stroke(Stroke::new(1.0, palette.border))
-                                            .corner_radius(CornerRadius::same(9))
-                                            .inner_margin(Margin::symmetric(12, 10))
-                                            .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    Icon::new(cat_icon)
-                                                        .size(16.0)
-                                                        .color(palette.accent)
-                                                        .paint(ui);
-                                                    ui.label(
-                                                        RichText::new(rule.category.label())
-                                                            .strong()
-                                                            .size(13.0),
-                                                    );
-                                                });
-                                                ui.add_space(6.0);
-                                                state.dirty |= path_row(
-                                                    ui,
-                                                    palette,
-                                                    "Save folder",
-                                                    &mut rule.directory,
+                            if state.categories_expanded {
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(8.0);
+                                while state.category_exts_inputs.len() < s.categories.len() {
+                                    let idx = state.category_exts_inputs.len();
+                                    state
+                                        .category_exts_inputs
+                                        .push(s.categories[idx].extensions.join(", "));
+                                }
+                                for (idx, rule) in s.categories.iter_mut().enumerate() {
+                                    let cat_icon = category_icon(
+                                        rule.category,
+                                        if rule.category == FileCategory::Torrents {
+                                            DownloadEngineKind::Torrent
+                                        } else {
+                                            DownloadEngineKind::Http
+                                        },
+                                    );
+                                    Frame::new()
+                                        .fill(palette.bg_input)
+                                        .stroke(Stroke::new(1.0, palette.border))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(12, 10))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                Icon::new(cat_icon)
+                                                    .size(15.0)
+                                                    .color(palette.accent)
+                                                    .paint(ui);
+                                                ui.label(
+                                                    RichText::new(rule.category.label())
+                                                        .strong()
+                                                        .size(12.5),
                                                 );
-                                                ui.add_space(4.0);
-                                                setting_row(
-                                                    ui,
-                                                    palette,
-                                                    "Extensions (comma-separated)",
-                                                    |ui| {
-                                                        if ui
-                                                            .add(
-                                                                egui::TextEdit::singleline(
-                                                                    &mut state.category_exts_inputs[idx],
-                                                                )
-                                                                .desired_width(280.0)
-                                                                .hint_text("mp4, mkv, webm"),
+                                            });
+                                            ui.add_space(6.0);
+                                            state.dirty |= path_row(
+                                                ui,
+                                                palette,
+                                                "Folder",
+                                                &mut rule.directory,
+                                            );
+                                            setting_row(
+                                                ui,
+                                                palette,
+                                                "Extensions",
+                                                Some("Comma-separated, e.g. mp4, mkv"),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut state.category_exts_inputs
+                                                                    [idx],
                                                             )
-                                                            .changed()
-                                                        {
-                                                            state.dirty = true;
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                        ui.add_space(6.0);
-                                    }
-                                },
-                            );
-                        }
+                                                            .desired_width(250.0)
+                                                            .hint_text("mp4, mkv, webm"),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        state.dirty = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    ui.add_space(6.0);
+                                }
+                            }
+                        });
+                }
 
-                        SettingsSection::Video => {
-                            settings_group_card(
+                SettingsSection::Video => {
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::Video,
+                        "Quality & Format Defaults",
+                        "Pre-selected options when adding YouTube and website media links",
+                        |ui| {
+                            setting_row(ui, palette, "Video quality", None, |ui| {
+                                egui::ComboBox::from_id_salt("set_vid_q")
+                                    .selected_text(s.video.default_quality.label())
+                                    .show_ui(ui, |ui| {
+                                        for &q in VideoQualityPreset::all_video_presets() {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut s.video.default_quality,
+                                                    q,
+                                                    q.label(),
+                                                )
+                                                .changed()
+                                            {
+                                                state.dirty = true;
+                                            }
+                                        }
+                                    });
+                            });
+                            setting_row(ui, palette, "Video container", None, |ui| {
+                                egui::ComboBox::from_id_salt("set_vid_fmt")
+                                    .selected_text(
+                                        s.video.default_video_format.as_str().to_uppercase(),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for f in [
+                                            VideoOutputFormat::Mp4,
+                                            VideoOutputFormat::Mkv,
+                                            VideoOutputFormat::Webm,
+                                        ] {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut s.video.default_video_format,
+                                                    f,
+                                                    f.as_str().to_uppercase(),
+                                                )
+                                                .changed()
+                                            {
+                                                state.dirty = true;
+                                            }
+                                        }
+                                    });
+                            });
+                            setting_row(ui, palette, "Audio extraction", None, |ui| {
+                                ui.horizontal(|ui| {
+                                    egui::ComboBox::from_id_salt("set_aud_fmt")
+                                        .selected_text(s.video.default_audio_format.label())
+                                        .show_ui(ui, |ui| {
+                                            for f in [
+                                                AudioOutputFormat::Best,
+                                                AudioOutputFormat::Mp3,
+                                                AudioOutputFormat::M4a,
+                                                AudioOutputFormat::Wav,
+                                                AudioOutputFormat::Flac,
+                                            ] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut s.video.default_audio_format,
+                                                        f,
+                                                        f.label(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    state.dirty = true;
+                                                }
+                                            }
+                                        });
+                                    egui::ComboBox::from_id_salt("set_aud_br")
+                                        .selected_text(format!(
+                                            "{} kbps",
+                                            s.video.default_audio_bitrate_kbps
+                                        ))
+                                        .show_ui(ui, |ui| {
+                                            for br in [128_u32, 192, 256, 320] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut s.video.default_audio_bitrate_kbps,
+                                                        br,
+                                                        format!("{br} kbps"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    state.dirty = true;
+                                                }
+                                            }
+                                        });
+                                });
+                            });
+                        },
+                    );
+
+                    ui.add_space(10.0);
+
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::FileText,
+                        "Subtitles, Metadata & Playlists",
+                        "Automatic extras applied during video downloads",
+                        |ui| {
+                            state.dirty |= toggle_row(
                                 ui,
                                 palette,
-                                IconName::Video,
-                                "Video & Audio Defaults",
-                                "Default presets applied when downloading from YouTube and video sites",
-                                |ui| {
-                                    setting_row(ui, palette, "Default video quality", |ui| {
-                                        egui::ComboBox::from_id_salt("set_vid_q")
-                                            .selected_text(s.video.default_quality.label())
-                                            .show_ui(ui, |ui| {
-                                                for &q in VideoQualityPreset::all_video_presets() {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut s.video.default_quality,
-                                                            q,
-                                                            q.label(),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        state.dirty = true;
-                                                    }
-                                                }
-                                            });
-                                    });
-                                    setting_row(ui, palette, "Default video format", |ui| {
-                                        egui::ComboBox::from_id_salt("set_vid_fmt")
-                                            .selected_text(
-                                                s.video.default_video_format.as_str().to_uppercase(),
-                                            )
-                                            .show_ui(ui, |ui| {
-                                                for f in [
-                                                    VideoOutputFormat::Mp4,
-                                                    VideoOutputFormat::Mkv,
-                                                    VideoOutputFormat::Webm,
-                                                ] {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut s.video.default_video_format,
-                                                            f,
-                                                            f.as_str().to_uppercase(),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        state.dirty = true;
-                                                    }
-                                                }
-                                            });
-                                    });
-                                    setting_row(ui, palette, "Default audio format & bitrate", |ui| {
-                                        egui::ComboBox::from_id_salt("set_aud_br")
-                                            .selected_text(format!(
-                                                "{} kbps",
-                                                s.video.default_audio_bitrate_kbps
-                                            ))
-                                            .show_ui(ui, |ui| {
-                                                for br in [128_u32, 192, 256, 320] {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut s.video.default_audio_bitrate_kbps,
-                                                            br,
-                                                            format!("{br} kbps"),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        state.dirty = true;
-                                                    }
-                                                }
-                                            });
-                                        egui::ComboBox::from_id_salt("set_aud_fmt")
-                                            .selected_text(s.video.default_audio_format.label())
-                                            .show_ui(ui, |ui| {
-                                                for f in [
-                                                    AudioOutputFormat::Best,
-                                                    AudioOutputFormat::Mp3,
-                                                    AudioOutputFormat::M4a,
-                                                    AudioOutputFormat::Wav,
-                                                    AudioOutputFormat::Flac,
-                                                ] {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut s.video.default_audio_format,
-                                                            f,
-                                                            f.label(),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        state.dirty = true;
-                                                    }
-                                                }
-                                            });
-                                    });
-                                },
+                                "Download subtitles automatically",
+                                "Fetch captions when available",
+                                &mut s.video.download_subtitles_by_default,
                             );
-
-                            ui.add_space(10.0);
-
-                            settings_group_card(
-                                ui,
-                                palette,
-                                IconName::FileText,
-                                "Subtitles, Metadata & yt-dlp",
-                                "Automatic embedding, playlist folder organization, and CLI options",
-                                |ui| {
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Download subtitles by default",
-                                        "Fetch subtitles automatically when available",
-                                        &mut s.video.download_subtitles_by_default,
-                                    );
-                                    setting_row(ui, palette, "Preferred subtitle language", |ui| {
+                            if s.video.download_subtitles_by_default {
+                                setting_row(
+                                    ui,
+                                    palette,
+                                    "Subtitle language",
+                                    Some("ISO code such as en, es, or hi"),
+                                    |ui| {
                                         state.dirty |= ui
                                             .add(
                                                 egui::TextEdit::singleline(
                                                     &mut s.video.subtitle_language,
                                                 )
-                                                .desired_width(120.0)
+                                                .desired_width(110.0)
                                                 .hint_text("en"),
                                             )
                                             .changed();
-                                    });
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Embed thumbnail",
-                                        "Write cover art into compatible media files",
-                                        &mut s.video.embed_thumbnail,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Embed metadata",
-                                        "Write uploader, title, and chapters metadata",
-                                        &mut s.video.embed_metadata,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Organize playlists into subfolders",
-                                        "Save playlist videos inside a playlist-named folder",
-                                        &mut s.video.organize_playlists_in_folders,
-                                    );
-                                    setting_row(ui, palette, "Extra yt-dlp flags", |ui| {
-                                        state.dirty |= ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut s.video.extra_ytdlp_args,
-                                                )
-                                                .desired_width(280.0)
-                                                .hint_text("--sponsorblock-remove sponsor"),
-                                            )
-                                            .changed();
-                                    });
-                                },
-                            );
-                        }
-
-                        SettingsSection::Torrent => {
-                            settings_group_card(
+                                    },
+                                );
+                            }
+                            state.dirty |= toggle_row(
                                 ui,
                                 palette,
-                                IconName::Magnet,
-                                "Torrent Storage & Bandwidth",
-                                "Managed aria2c storage folder and global BitTorrent speed caps",
-                                |ui| {
-                                    state.dirty |= path_row(
-                                        ui,
-                                        palette,
-                                        "Torrent download folder",
-                                        &mut s.torrent.download_dir,
-                                    );
-                                    setting_row(ui, palette, "Torrent download limit (KB/s, 0=unlimited)", |ui| {
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut state.torrent_dl_kb,
-                                                )
-                                                .desired_width(110.0),
-                                            )
-                                            .changed()
-                                        {
-                                            state.dirty = true;
-                                        }
-                                    });
-                                    setting_row(ui, palette, "Torrent upload limit (KB/s, 0=unlimited)", |ui| {
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut state.torrent_ul_kb,
-                                                )
-                                                .desired_width(110.0),
-                                            )
-                                            .changed()
-                                        {
-                                            state.dirty = true;
-                                        }
-                                    });
-                                },
+                                "Embed cover thumbnail",
+                                "Attach artwork directly into compatible audio/video files",
+                                &mut s.video.embed_thumbnail,
                             );
-
-                            ui.add_space(10.0);
-
-                            settings_group_card(
+                            state.dirty |= toggle_row(
                                 ui,
                                 palette,
-                                IconName::Network,
-                                "Peers, Seeding & RPC",
-                                "Peer discovery, seeding ratio policy, and local aria2c RPC port",
+                                "Embed title & chapter metadata",
+                                "Include uploader, description, and chapters",
+                                &mut s.video.embed_metadata,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Save playlists in subfolders",
+                                "Group playlist items inside a named directory",
+                                &mut s.video.organize_playlists_in_folders,
+                            );
+                        },
+                    );
+                }
+
+                SettingsSection::Torrent => {
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::Magnet,
+                        "Storage & Speed Caps",
+                        "Where torrents are saved and optional BitTorrent speed limits",
+                        |ui| {
+                            state.dirty |= path_row(
+                                ui,
+                                palette,
+                                "Torrent download folder",
+                                &mut s.torrent.download_dir,
+                            );
+                            state.dirty |= speed_limit_row(
+                                ui,
+                                palette,
+                                "Download limit",
+                                &mut state.torrent_dl_kb,
+                            );
+                            state.dirty |= speed_limit_row(
+                                ui,
+                                palette,
+                                "Upload limit",
+                                &mut state.torrent_ul_kb,
+                            );
+                        },
+                    );
+
+                    ui.add_space(10.0);
+
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::Network,
+                        "Peers & Seeding",
+                        "Control discovery protocols and sharing after completion",
+                        |ui| {
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Enable DHT",
+                                "Discover peers without relying solely on trackers",
+                                &mut s.torrent.enable_dht,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Enable Peer Exchange (PEX)",
+                                "Share peer lists directly with connected swarm peers",
+                                &mut s.torrent.enable_pex,
+                            );
+                            setting_row(
+                                ui,
+                                palette,
+                                "Max peers per torrent",
+                                Some("Higher values can improve swarm speed (5–300)"),
                                 |ui| {
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Enable DHT",
-                                        "Distributed Hash Table for trackerless peer discovery",
-                                        &mut s.torrent.enable_dht,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Enable Peer Exchange (PEX)",
-                                        "Exchange peer lists directly with connected swarm peers",
-                                        &mut s.torrent.enable_pex,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Seed after completion",
-                                        "Continue seeding completed torrents up to the seed ratio limit",
-                                        &mut s.torrent.seed_after_completion,
-                                    );
-                                    setting_row(ui, palette, "Default seed ratio (0=unlimited)", |ui| {
+                                    state.dirty |= ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut s.torrent.max_peers_per_torrent,
+                                            )
+                                            .range(5..=300),
+                                        )
+                                        .changed();
+                                },
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Seed after completion",
+                                "Continue uploading until the target ratio is reached",
+                                &mut s.torrent.seed_after_completion,
+                            );
+                            if s.torrent.seed_after_completion {
+                                setting_row(
+                                    ui,
+                                    palette,
+                                    "Target seed ratio",
+                                    Some("Enter 0 for unlimited seeding"),
+                                    |ui| {
                                         if ui
                                             .add(
                                                 egui::TextEdit::singleline(
@@ -970,931 +1083,964 @@ pub fn render_settings_page(
                                         {
                                             state.dirty = true;
                                         }
-                                    });
-                                    setting_row(ui, palette, "Max peers per torrent", |ui| {
-                                        state.dirty |= ui
-                                            .add(
-                                                egui::DragValue::new(
-                                                    &mut s.torrent.max_peers_per_torrent,
-                                                )
-                                                .range(5..=300),
-                                            )
-                                            .changed();
-                                    });
-                                    setting_row(ui, palette, "Local aria2 RPC port (127.0.0.1)", |ui| {
-                                        state.dirty |= ui
-                                            .add(
-                                                egui::DragValue::new(&mut s.torrent.rpc_port)
-                                                    .range(1024..=65535),
-                                            )
-                                            .changed();
-                                    });
-                                },
-                            );
-                        }
+                                    },
+                                );
+                            }
+                        },
+                    );
+                }
 
-                        SettingsSection::Network => {
-                            settings_group_card(
+                SettingsSection::Network => {
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::ArrowDown,
+                        "Global Speed Limits",
+                        "Cap combined bandwidth used across all downloads",
+                        |ui| {
+                            state.dirty |= speed_limit_row(
                                 ui,
                                 palette,
-                                IconName::ArrowDown,
-                                "Global Bandwidth, Timeouts & User-Agent",
-                                "Throttle total throughput and configure HTTP client defaults",
-                                |ui| {
-                                    setting_row(ui, palette, "Global download limit (KB/s, 0=unlimited)", |ui| {
+                                "Global download limit",
+                                &mut state.global_dl_kb,
+                            );
+                            state.dirty |= speed_limit_row(
+                                ui,
+                                palette,
+                                "Global upload limit",
+                                &mut state.global_ul_kb,
+                            );
+                        },
+                    );
+
+                    ui.add_space(10.0);
+
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::Network,
+                        "HTTP / SOCKS Proxy",
+                        "Credentials are encrypted on this PC using Windows DPAPI",
+                        |ui| {
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Use a proxy server",
+                                "Route HTTP/HTTPS traffic through your configured proxy",
+                                &mut s.network.proxy_enabled,
+                            );
+                            if s.network.proxy_enabled {
+                                ui.add_space(2.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                setting_row(
+                                    ui,
+                                    palette,
+                                    "Proxy URL",
+                                    Some("Supports http://, https://, and socks5://"),
+                                    |ui| {
+                                        state.dirty |= ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut s.network.proxy_url,
+                                                )
+                                                .desired_width(260.0)
+                                                .hint_text("http://127.0.0.1:8080"),
+                                            )
+                                            .changed();
+                                    },
+                                );
+                                setting_row(ui, palette, "Username", None, |ui| {
+                                    state.dirty |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut s.network.proxy_username,
+                                            )
+                                            .desired_width(200.0)
+                                            .hint_text("Optional"),
+                                        )
+                                        .changed();
+                                });
+                                setting_row(ui, palette, "Password", None, |ui| {
+                                    ui.horizontal(|ui| {
                                         if ui
                                             .add(
-                                                egui::TextEdit::singleline(&mut state.global_dl_kb)
-                                                    .desired_width(110.0),
+                                                egui::TextEdit::singleline(
+                                                    &mut state.proxy_pass_input,
+                                                )
+                                                .password(!state.show_proxy_pass)
+                                                .desired_width(175.0)
+                                                .hint_text(
+                                                    if s.network.proxy_password_protected.is_some()
+                                                    {
+                                                        "Saved (type to replace)"
+                                                    } else {
+                                                        "Optional"
+                                                    },
+                                                ),
                                             )
                                             .changed()
                                         {
                                             state.dirty = true;
                                         }
-                                    });
-                                    setting_row(ui, palette, "Global upload limit (KB/s, 0=unlimited)", |ui| {
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut state.global_ul_kb)
-                                                    .desired_width(110.0),
-                                            )
-                                            .changed()
+                                        let eye_icon = if state.show_proxy_pass {
+                                            IconName::EyeOff
+                                        } else {
+                                            IconName::Eye
+                                        };
+                                        if icon_action_button(
+                                            ui,
+                                            palette,
+                                            eye_icon,
+                                            "Toggle password visibility",
+                                            palette.text_primary,
+                                        )
+                                        .clicked()
                                         {
-                                            state.dirty = true;
+                                            state.show_proxy_pass = !state.show_proxy_pass;
                                         }
-                                    });
-                                    setting_row(ui, palette, "Timeouts (seconds)", |ui| {
-                                        state.dirty |= ui
-                                            .add(
-                                                egui::DragValue::new(
-                                                    &mut s.network.read_timeout_secs,
-                                                )
-                                                .range(10..=300),
-                                            )
-                                            .changed();
-                                        ui.label("Read:");
-                                        ui.add_space(8.0);
-                                        state.dirty |= ui
-                                            .add(
-                                                egui::DragValue::new(
-                                                    &mut s.network.connect_timeout_secs,
-                                                )
-                                                .range(5..=120),
-                                            )
-                                            .changed();
-                                        ui.label("Connect:");
-                                    });
-                                    setting_row(ui, palette, "Network retries", |ui| {
-                                        state.dirty |= ui
-                                            .add(
-                                                egui::DragValue::new(&mut s.network.retry_count)
-                                                    .range(0..=10),
-                                            )
-                                            .changed();
-                                    });
-                                    setting_row(ui, palette, "Default User-Agent", |ui| {
-                                        state.dirty |= ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut s.network.user_agent)
-                                                    .desired_width(280.0),
-                                            )
-                                            .changed();
-                                    });
-                                },
-                            );
-
-                            ui.add_space(10.0);
-
-                            settings_group_card(
-                                ui,
-                                palette,
-                                IconName::Network,
-                                "HTTP / SOCKS Proxy",
-                                "Credentials are protected at rest using Windows DPAPI encryption",
-                                |ui| {
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Enable proxy",
-                                        "Route HTTP/HTTPS traffic through the specified proxy server",
-                                        &mut s.network.proxy_enabled,
-                                    );
-                                    if s.network.proxy_enabled {
-                                        setting_row(ui, palette, "Proxy URL", |ui| {
-                                            state.dirty |= ui
-                                                .add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut s.network.proxy_url,
-                                                    )
-                                                    .desired_width(280.0)
-                                                    .hint_text("http://127.0.0.1:8080"),
-                                                )
-                                                .changed();
-                                        });
-                                        setting_row(ui, palette, "Username", |ui| {
-                                            state.dirty |= ui
-                                                .add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut s.network.proxy_username,
-                                                    )
-                                                    .desired_width(200.0),
-                                                )
-                                                .changed();
-                                        });
-                                        setting_row(ui, palette, "Password", |ui| {
-                                            if s.network.proxy_password_protected.is_some()
-                                                && secondary_icon_button(
-                                                    ui,
-                                                    palette,
-                                                    IconName::Trash2,
-                                                    "Clear",
-                                                )
-                                                .clicked()
-                                            {
-                                                s.network.proxy_password_protected = None;
-                                                state.proxy_pass_input.clear();
-                                                state.dirty = true;
-                                            }
-                                            let eye_icon = if state.show_proxy_pass {
-                                                IconName::EyeOff
-                                            } else {
-                                                IconName::Eye
-                                            };
-                                            if crate::components::icon_action_button(
+                                        if s.network.proxy_password_protected.is_some()
+                                            && secondary_icon_button(
                                                 ui,
                                                 palette,
-                                                eye_icon,
-                                                "Toggle password visibility",
-                                                palette.text_primary,
+                                                IconName::Trash2,
+                                                "Clear",
                                             )
                                             .clicked()
-                                            {
-                                                state.show_proxy_pass = !state.show_proxy_pass;
-                                            }
-                                            if ui
-                                                .add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut state.proxy_pass_input,
-                                                    )
-                                                    .password(!state.show_proxy_pass)
-                                                    .desired_width(170.0)
-                                                    .hint_text(
-                                                        if s.network.proxy_password_protected.is_some() {
-                                                            "Saved (enter to replace)"
-                                                        } else {
-                                                            "Optional password"
-                                                        },
-                                                    ),
-                                                )
-                                                .changed()
-                                            {
-                                                state.dirty = true;
-                                            }
-                                        });
-                                    }
-                                },
-                            );
-                        }
-
-                        SettingsSection::Appearance => {
-                            settings_group_card(
-                                ui,
-                                palette,
-                                IconName::Eye,
-                                "Theme & Accent Color",
-                                "Switch dark/light mode and customize accent highlights",
-                                |ui| {
-                                    setting_row(ui, palette, "Theme mode", |ui| {
-                                        for t in [
-                                            ThemeMode::System,
-                                            ThemeMode::Light,
-                                            ThemeMode::Dark,
-                                        ] {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut s.appearance.theme,
-                                                    t,
-                                                    t.label(),
-                                                )
-                                                .changed()
-                                            {
-                                                state.dirty = true;
-                                            }
+                                        {
+                                            s.network.proxy_password_protected = None;
+                                            state.proxy_pass_input.clear();
+                                            state.dirty = true;
                                         }
                                     });
-                                    setting_row(ui, palette, "Accent color", |ui| {
-                                        for &acc in accent_options().iter().rev() {
-                                            let [r, g, b] = acc.rgb();
-                                            let selected = s.appearance.accent == acc;
-                                            let dot_col = Color32::from_rgb(r, g, b);
-                                            let fill = if selected {
-                                                palette.accent_soft
-                                            } else {
-                                                Color32::TRANSPARENT
-                                            };
-                                            let stroke = if selected {
-                                                Stroke::new(1.0, palette.accent)
-                                            } else {
-                                                Stroke::new(1.0, palette.border)
-                                            };
-                                            let resp = Frame::new()
-                                                .fill(fill)
-                                                .stroke(stroke)
-                                                .corner_radius(CornerRadius::same(99))
-                                                .inner_margin(Margin::symmetric(10, 4))
-                                                .show(ui, |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        let (dr, _) = ui.allocate_exact_size(
-                                                            vec2(10.0, 10.0),
-                                                            egui::Sense::hover(),
-                                                        );
-                                                        ui.painter().circle_filled(
-                                                            dr.center(),
-                                                            5.0,
-                                                            dot_col,
-                                                        );
-                                                        ui.label(
-                                                            RichText::new(acc.label())
-                                                                .size(12.0),
-                                                        );
-                                                    });
-                                                })
-                                                .response
-                                                .interact(egui::Sense::click())
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                            if resp.clicked() {
-                                                s.appearance.accent = acc;
-                                                state.dirty = true;
-                                            }
-                                        }
-                                    });
-                                },
-                            );
+                                });
+                            }
+                        },
+                    );
+                }
 
-                            ui.add_space(10.0);
-
-                            settings_group_card(
-                                ui,
-                                palette,
-                                IconName::LayoutDashboard,
-                                "Density & Rendering",
-                                "Tune row density, animations, and live UI update rate",
-                                |ui| {
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Compact list density",
-                                        "Show denser download cards to fit more items on screen",
-                                        &mut s.appearance.compact_mode,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Enable progress bar animations",
-                                        "Animate active transfer shimmer bars",
-                                        &mut s.appearance.animations_enabled,
-                                    );
-                                    setting_row(ui, palette, "UI refresh rate (updates/sec)", |ui| {
-                                        state.dirty |= ui
-                                            .add(
-                                                egui::DragValue::new(
-                                                    &mut s.appearance.ui_updates_per_sec,
-                                                )
-                                                .range(2..=15),
+                SettingsSection::Appearance => {
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::Eye,
+                        "Theme & Accent",
+                        "Choose light or dark mode and your highlight color",
+                        |ui| {
+                            setting_row(ui, palette, "Theme mode", None, |ui| {
+                                ui.horizontal(|ui| {
+                                    for t in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark]
+                                    {
+                                        if ui
+                                            .selectable_value(
+                                                &mut s.appearance.theme,
+                                                t,
+                                                t.label(),
                                             )
-                                            .changed();
-                                    });
-                                },
-                            );
-                        }
-
-                        SettingsSection::Components => {
-                            let missing_count = snap
-                                .engines
-                                .iter()
-                                .filter(|e| !e.healthy || !e.secondary_binaries_ok)
-                                .count();
-                            let any_busy = snap.engines.iter().any(|e| e.active_op.is_some());
-
-                            settings_group_card(
-                                ui,
-                                palette,
-                                IconName::RefreshCw,
-                                "Component Manager & Update Policy",
-                                "Install, update, repair, roll back, and uninstall external download components",
-                                |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        if missing_count == 0 && !snap.engines.is_empty() {
-                                            status_badge(ui, "All Components Ready", palette.success);
+                                            .changed()
+                                        {
+                                            state.dirty = true;
+                                        }
+                                    }
+                                });
+                            });
+                            setting_row(ui, palette, "Accent color", None, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for &acc in accent_options() {
+                                        let [r, g, b] = acc.rgb();
+                                        let selected = s.appearance.accent == acc;
+                                        let dot_col = Color32::from_rgb(r, g, b);
+                                        let fill = if selected {
+                                            palette.accent_soft
                                         } else {
-                                            status_badge(
-                                                ui,
-                                                &format!("{missing_count} Component(s) Need Attention"),
-                                                palette.warning,
-                                            );
-                                        }
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Managed store: {}",
-                                                s.advanced.data_dir.join("components").display()
-                                            ))
-                                            .size(11.0)
-                                            .color(palette.text_muted),
-                                        );
-                                    });
-                                    ui.add_space(6.0);
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Check for component updates on startup",
-                                        "Inspect official GitHub release tags for yt-dlp, FFmpeg, and aria2",
-                                        &mut s.engines.auto_check_updates,
-                                    );
-                                    state.dirty |= toggle_row(
-                                        ui,
-                                        palette,
-                                        "Auto-update MDM-managed components",
-                                        "Automatically install newer verified releases for MDM-managed components",
-                                        &mut s.engines.auto_update_engines,
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        if ui
-                                            .add_enabled_ui(!any_busy, |ui| {
-                                                secondary_icon_button(
-                                                    ui,
-                                                    palette,
-                                                    IconName::RefreshCw,
-                                                    "Verify Health",
-                                                )
-                                            })
-                                            .inner
-                                            .clicked()
-                                        {
-                                            action = SettingsPageAction::RefreshComponents(false);
-                                        }
-                                        if ui
-                                            .add_enabled_ui(!any_busy, |ui| {
-                                                secondary_icon_button(
-                                                    ui,
-                                                    palette,
-                                                    IconName::ExternalLink,
-                                                    "Check Online Updates",
-                                                )
-                                            })
-                                            .inner
-                                            .clicked()
-                                        {
-                                            action = SettingsPageAction::RefreshComponents(true);
-                                        }
-                                        if missing_count > 0
-                                            && ui
-                                                .add_enabled_ui(!any_busy, |ui| {
-                                                    primary_icon_button(
-                                                        ui,
-                                                        palette,
-                                                        IconName::Download,
-                                                        "Install All Missing",
-                                                    )
-                                                })
-                                                .inner
-                                                .clicked()
-                                        {
-                                            action = SettingsPageAction::InstallAllMissingComponents;
-                                        }
-                                    });
-                                },
-                            );
-
-                            ui.add_space(10.0);
-
-                            settings_group_card(
-                                ui,
-                                palette,
-                                IconName::AppWindow,
-                                "Installed & Available Components",
-                                "Every download component uses mandatory SHA-256 verification and versioned storage",
-                                |ui| {
-                                    for eng in &snap.engines {
-                                        let busy = eng.active_op.is_some();
-                                        let is_healthy = eng.healthy && eng.secondary_binaries_ok;
-                                        Frame::new()
-                                            .fill(palette.bg_input)
-                                            .stroke(Stroke::new(1.0, palette.border))
-                                            .corner_radius(CornerRadius::same(9))
-                                            .inner_margin(Margin::symmetric(12, 10))
+                                            Color32::TRANSPARENT
+                                        };
+                                        let stroke = if selected {
+                                            Stroke::new(1.0, palette.accent)
+                                        } else {
+                                            Stroke::new(1.0, palette.border)
+                                        };
+                                        let resp = Frame::new()
+                                            .fill(fill)
+                                            .stroke(stroke)
+                                            .corner_radius(CornerRadius::same(99))
+                                            .inner_margin(Margin::symmetric(10, 5))
                                             .show(ui, |ui| {
-                                                ui.horizontal_wrapped(|ui| {
-                                                    Icon::new(if is_healthy {
-                                                        IconName::CircleCheck
-                                                    } else {
-                                                        IconName::TriangleAlert
-                                                    })
-                                                    .size(16.0)
-                                                    .color(if is_healthy {
-                                                        palette.success
-                                                    } else if eng.installed {
-                                                        palette.warning
-                                                    } else {
-                                                        palette.danger
-                                                    })
-                                                    .paint(ui);
-                                                    ui.label(
-                                                        RichText::new(eng.kind.label())
-                                                            .size(13.5)
-                                                            .strong(),
+                                                ui.horizontal(|ui| {
+                                                    let (dr, _) = ui.allocate_exact_size(
+                                                        vec2(10.0, 10.0),
+                                                        egui::Sense::hover(),
                                                     );
-                                                    if is_healthy {
-                                                        status_badge(
-                                                            ui,
-                                                            eng.version
-                                                                .as_deref()
-                                                                .unwrap_or("Healthy"),
-                                                            palette.success,
-                                                        );
-                                                    } else if eng.installed {
-                                                        status_badge(
-                                                            ui,
-                                                            "Repair Needed",
-                                                            palette.warning,
-                                                        );
-                                                    } else {
-                                                        status_badge(
-                                                            ui,
-                                                            "Not Installed",
-                                                            palette.danger,
-                                                        );
-                                                    }
-                                                    status_badge(
-                                                        ui,
-                                                        eng.install_source.label(),
-                                                        match eng.install_source {
-                                                            ComponentInstallSource::MdmManaged => palette.accent,
-                                                            ComponentInstallSource::NotFound => palette.text_muted,
-                                                            _ => palette.info,
-                                                        },
+                                                    ui.painter().circle_filled(
+                                                        dr.center(),
+                                                        5.0,
+                                                        dot_col,
                                                     );
-                                                    if let Some(ref latest) = eng.latest_version {
-                                                        let badge_txt = if eng.update_available {
-                                                            format!("Update: {latest}")
-                                                        } else {
-                                                            format!("Latest: {latest}")
-                                                        };
-                                                        status_badge(
-                                                            ui,
-                                                            &badge_txt,
-                                                            if eng.update_available {
-                                                                palette.warning
-                                                            } else {
-                                                                palette.info
-                                                            },
-                                                        );
-                                                    }
+                                                    ui.label(RichText::new(acc.label()).size(12.0));
                                                 });
-
-                                                ui.add_space(4.0);
-                                                let mut meta_parts = Vec::new();
-                                                if !eng.required_by.is_empty() {
-                                                    meta_parts.push(format!(
-                                                        "Required by: {}",
-                                                        eng.required_by.join(", ")
-                                                    ));
-                                                }
-                                                if !eng.license.is_empty() {
-                                                    meta_parts.push(format!("License: {}", eng.license));
-                                                }
-                                                if let Some(sz) = eng.size_bytes
-                                                    && sz > 0
-                                                {
-                                                    meta_parts.push(format!("Size: {}", format_bytes(sz)));
-                                                }
-                                                if !meta_parts.is_empty() {
-                                                    ui.label(
-                                                        RichText::new(meta_parts.join("  ·  "))
-                                                            .size(11.5)
-                                                            .color(palette.text_secondary),
-                                                    );
-                                                }
-
-                                                if let Some(ref sec_st) = eng.secondary_status {
-                                                    ui.label(
-                                                        RichText::new(format!("Paired check: {sec_st}"))
-                                                            .size(11.0)
-                                                            .color(if eng.secondary_binaries_ok {
-                                                                palette.success
-                                                            } else {
-                                                                palette.warning
-                                                            }),
-                                                    );
-                                                }
-
-                                                if let Some(ref p) = eng.path {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "Path: {}",
-                                                            p.to_string_lossy()
-                                                        ))
-                                                        .size(11.0)
-                                                        .color(palette.text_muted),
-                                                    );
-                                                }
-
-                                                if let Some(ref prev) = eng.previous_version {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "Rollback available: v{prev}"
-                                                        ))
-                                                        .size(11.0)
-                                                        .color(palette.text_muted),
-                                                    );
-                                                }
-
-                                                if let Some(ref err) = eng.error {
-                                                    ui.add_space(2.0);
-                                                    ui.label(
-                                                        RichText::new(err)
-                                                            .size(11.0)
-                                                            .color(palette.danger),
-                                                    );
-                                                }
-
-                                                if let Some(op) = eng.active_op {
-                                                    ui.add_space(4.0);
-                                                    ui.horizontal(|ui| {
-                                                        Icon::new(IconName::LoaderCircle)
-                                                            .size(14.0)
-                                                            .color(palette.accent)
-                                                            .paint_spinning(ui);
-                                                        let label_text = match eng.op_progress {
-                                                            Some(p) if p > 0.0 => {
-                                                                format!(
-                                                                    "{} ({}%)",
-                                                                    op.label(),
-                                                                    (p * 100.0).round().clamp(0.0, 100.0) as u32
-                                                                )
-                                                            }
-                                                            _ => op.label().to_string(),
-                                                        };
-                                                        ui.label(
-                                                            RichText::new(label_text)
-                                                                .size(11.5)
-                                                                .color(palette.accent),
-                                                        );
-                                                        if matches!(
-                                                            op,
-                                                            ComponentOp::Installing
-                                                                | ComponentOp::Updating
-                                                                | ComponentOp::Repairing
-                                                        ) {
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(
-                                                                    egui::Align::Center,
-                                                                ),
-                                                                |ui| {
-                                                                    if icon_action_button(
-                                                                        ui,
-                                                                        palette,
-                                                                        IconName::X,
-                                                                        "Cancel component download",
-                                                                        palette.danger,
-                                                                    )
-                                                                    .clicked()
-                                                                    {
-                                                                        action = SettingsPageAction::CancelComponentOp(
-                                                                            eng.kind,
-                                                                        );
-                                                                    }
-                                                                },
-                                                            );
-                                                        }
-                                                    });
-                                                    animated_progress_bar(
-                                                        ui,
-                                                        palette,
-                                                        eng.op_progress.unwrap_or(0.35),
-                                                        true,
-                                                        palette.accent,
-                                                        4.0,
-                                                    );
-                                                }
-
-                                                ui.add_space(6.0);
-                                                ui.add_enabled_ui(!busy, |ui| {
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        let install_lbl = if !eng.installed {
-                                                            "Install"
-                                                        } else if eng.update_available {
-                                                            "Update"
-                                                        } else if eng.install_source != ComponentInstallSource::MdmManaged {
-                                                            "Switch to Managed"
-                                                        } else {
-                                                            "Reinstall"
-                                                        };
-
-                                                        if !eng.installed || eng.update_available {
-                                                            if primary_icon_button(
-                                                                ui,
-                                                                palette,
-                                                                IconName::Download,
-                                                                install_lbl,
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                action = SettingsPageAction::InstallOrUpdateComponent(eng.kind);
-                                                            }
-                                                        } else if secondary_icon_button(
-                                                            ui,
-                                                            palette,
-                                                            IconName::Download,
-                                                            install_lbl,
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            action = SettingsPageAction::InstallOrUpdateComponent(eng.kind);
-                                                        }
-
-                                                        if (eng.installed || eng.lifecycle == mdm_models::ComponentLifecycleState::Corrupted)
-                                                            && secondary_icon_button(
-                                                                ui,
-                                                                palette,
-                                                                IconName::RefreshCw,
-                                                                "Repair",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            action = SettingsPageAction::RepairComponent(eng.kind);
-                                                        }
-
-                                                        if eng.previous_version.is_some()
-                                                            && secondary_icon_button(
-                                                                ui,
-                                                                palette,
-                                                                IconName::History,
-                                                                "Rollback",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            action = SettingsPageAction::RollbackComponent(eng.kind);
-                                                        }
-
-                                                        let can_uninstall = matches!(
-                                                            eng.install_source,
-                                                            ComponentInstallSource::MdmManaged
-                                                                | ComponentInstallSource::LegacyManaged
-                                                        ) || eng.lifecycle == mdm_models::ComponentLifecycleState::Corrupted;
-
-                                                        if can_uninstall
-                                                            && secondary_icon_button(
-                                                                ui,
-                                                                palette,
-                                                                IconName::Trash2,
-                                                                "Uninstall",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            action = SettingsPageAction::UninstallComponent(eng.kind);
-                                                        }
-
-                                                        if secondary_icon_button(
-                                                            ui,
-                                                            palette,
-                                                            IconName::FolderOpen,
-                                                            "Browse .exe",
-                                                        )
-                                                        .clicked()
-                                                            && let Some(p) = rfd::FileDialog::new()
-                                                                .add_filter("Executable", &["exe"])
-                                                                .pick_file()
-                                                        {
-                                                            match eng.kind {
-                                                                ManagedEngineKind::YtDlp => {
-                                                                    s.engines.ytdlp_path = Some(p)
-                                                                }
-                                                                ManagedEngineKind::Aria2 => {
-                                                                    s.engines.aria2_path = Some(p)
-                                                                }
-                                                                ManagedEngineKind::Ffmpeg => {
-                                                                    s.engines.ffmpeg_path = Some(p)
-                                                                }
-                                                                ManagedEngineKind::Deno => {
-                                                                    s.engines.deno_path = Some(p)
-                                                                }
-                                                            }
-                                                            state.dirty = true;
-                                                        }
-
-                                                        let has_override = match eng.kind {
-                                                            ManagedEngineKind::YtDlp => {
-                                                                s.engines.ytdlp_path.is_some()
-                                                            }
-                                                            ManagedEngineKind::Aria2 => {
-                                                                s.engines.aria2_path.is_some()
-                                                            }
-                                                            ManagedEngineKind::Ffmpeg => {
-                                                                s.engines.ffmpeg_path.is_some()
-                                                            }
-                                                            ManagedEngineKind::Deno => {
-                                                                s.engines.deno_path.is_some()
-                                                            }
-                                                        };
-                                                        if has_override
-                                                            && secondary_icon_button(
-                                                                ui,
-                                                                palette,
-                                                                IconName::X,
-                                                                "Clear Override",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            match eng.kind {
-                                                                ManagedEngineKind::YtDlp => {
-                                                                    s.engines.ytdlp_path = None
-                                                                }
-                                                                ManagedEngineKind::Aria2 => {
-                                                                    s.engines.aria2_path = None
-                                                                }
-                                                                ManagedEngineKind::Ffmpeg => {
-                                                                    s.engines.ffmpeg_path = None
-                                                                }
-                                                                ManagedEngineKind::Deno => {
-                                                                    s.engines.deno_path = None
-                                                                }
-                                                            }
-                                                            state.dirty = true;
-                                                        }
-                                                    });
-                                                });
-                                            });
-                                        ui.add_space(6.0);
+                                            })
+                                            .response
+                                            .interact(egui::Sense::click())
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if resp.clicked() {
+                                            s.appearance.accent = acc;
+                                            state.dirty = true;
+                                        }
                                     }
-                                },
-                            );
-                        }
+                                });
+                            });
+                        },
+                    );
 
-                        SettingsSection::Advanced => {
-                            settings_group_card(
+                    ui.add_space(10.0);
+
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::LayoutDashboard,
+                        "Display & Motion",
+                        "Adjust spacing and animation preferences",
+                        |ui| {
+                            state.dirty |= toggle_row(
                                 ui,
                                 palette,
-                                IconName::Power,
-                                "Protocols, Logging & Power",
-                                "Low-level protocol toggles, logging verbosity, and auto-exit timing",
-                                |ui| {
-                                    setting_row(ui, palette, "Logging verbosity", |ui| {
-                                        egui::ComboBox::from_id_salt("set_log_level")
-                                            .selected_text(&s.advanced.log_level)
-                                            .show_ui(ui, |ui| {
-                                                for lvl in ["trace", "debug", "info", "warn", "error"]
-                                                {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut s.advanced.log_level,
-                                                            lvl.to_string(),
-                                                            lvl,
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        state.dirty = true;
-                                                    }
-                                                }
-                                            });
-                                    });
-                                    state.dirty |= toggle_row(
+                                "Compact list view",
+                                "Show tighter rows so more downloads fit on screen",
+                                &mut s.appearance.compact_mode,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Progress bar animations",
+                                "Show a subtle animated shimmer on active downloads",
+                                &mut s.appearance.animations_enabled,
+                            );
+                        },
+                    );
+                }
+
+                SettingsSection::Components => {
+                    let any_busy = snap.engines.iter().any(|e| e.active_op.is_some());
+
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::RefreshCw,
+                        "Update Policy",
+                        "Official verified binaries downloaded with SHA-256 verification",
+                        |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if missing_components == 0 && !snap.engines.is_empty() {
+                                    status_badge(ui, "All Components Ready", palette.success);
+                                } else {
+                                    status_badge(
                                         ui,
-                                        palette,
-                                        "Allow FTP download URLs",
-                                        "Permit ftp:// links in addition to HTTP/HTTPS",
-                                        &mut s.advanced.ftp_enabled,
+                                        &format!("{missing_components} Need Attention"),
+                                        palette.warning,
                                     );
-                                    setting_row(ui, palette, "Auto-exit countdown delay (seconds)", |ui| {
-                                        state.dirty |= ui
-                                            .add(
-                                                egui::DragValue::new(
-                                                    &mut s.advanced.shutdown_delay_secs,
-                                                )
-                                                .range(3..=120),
-                                            )
-                                            .changed();
-                                    });
-                                },
-                            );
-
-                            ui.add_space(10.0);
-
-                            settings_group_card(
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Folder: {}",
+                                        s.advanced.data_dir.join("components").display()
+                                    ))
+                                    .size(11.0)
+                                    .color(palette.text_muted),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            state.dirty |= toggle_row(
                                 ui,
                                 palette,
-                                IconName::Save,
-                                "Data, Backups & Reset",
-                                "Back up or restore SQLite state, export diagnostics, or reset defaults",
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Application data directory: {}",
-                                            s.advanced.data_dir.display()
-                                        ))
-                                        .size(12.0)
-                                        .color(palette.text_secondary),
-                                    );
-                                    ui.add_space(8.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        if secondary_icon_button(
+                                "Check for updates on startup",
+                                "Compare installed versions against official GitHub releases",
+                                &mut s.engines.auto_check_updates,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Auto-update managed components",
+                                "Keep MDM-managed tools up to date automatically",
+                                &mut s.engines.auto_update_engines,
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if missing_components > 0
+                                    && ui
+                                        .add_enabled_ui(!any_busy, |ui| {
+                                            primary_icon_button(
+                                                ui,
+                                                palette,
+                                                IconName::Download,
+                                                "Install All Missing",
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                {
+                                    action = SettingsPageAction::InstallAllMissingComponents;
+                                }
+                                if ui
+                                    .add_enabled_ui(!any_busy, |ui| {
+                                        secondary_icon_button(
                                             ui,
                                             palette,
                                             IconName::ExternalLink,
-                                            "Open Data Folder",
+                                            "Check Updates",
                                         )
-                                        .clicked()
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    action = SettingsPageAction::RefreshComponents(true);
+                                }
+                                if ui
+                                    .add_enabled_ui(!any_busy, |ui| {
+                                        secondary_icon_button(
+                                            ui,
+                                            palette,
+                                            IconName::RefreshCw,
+                                            "Verify All",
+                                        )
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    action = SettingsPageAction::RefreshComponents(false);
+                                }
+                            });
+                        },
+                    );
+
+                    ui.add_space(10.0);
+
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::AppWindow,
+                        "Managed Engines",
+                        "Install, update, repair, roll back, or select a custom executable",
+                        |ui| {
+                            for eng in &snap.engines {
+                                let busy = eng.active_op.is_some();
+                                let is_healthy = eng.healthy && eng.secondary_binaries_ok;
+                                Frame::new()
+                                    .fill(palette.bg_input)
+                                    .stroke(Stroke::new(1.0, palette.border))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        // Title & status badges
+                                        ui.horizontal_wrapped(|ui| {
+                                            Icon::new(if is_healthy {
+                                                IconName::CircleCheck
+                                            } else {
+                                                IconName::TriangleAlert
+                                            })
+                                            .size(16.0)
+                                            .color(if is_healthy {
+                                                palette.success
+                                            } else if eng.installed {
+                                                palette.warning
+                                            } else {
+                                                palette.danger
+                                            })
+                                            .paint(ui);
+                                            ui.label(
+                                                RichText::new(eng.kind.label())
+                                                    .size(13.5)
+                                                    .strong(),
+                                            );
+                                            if is_healthy {
+                                                status_badge(
+                                                    ui,
+                                                    eng.version.as_deref().unwrap_or("Ready"),
+                                                    palette.success,
+                                                );
+                                            } else if eng.installed {
+                                                status_badge(ui, "Repair Needed", palette.warning);
+                                            } else {
+                                                status_badge(ui, "Not Installed", palette.danger);
+                                            }
+                                            if eng.update_available
+                                                && let Some(ref latest) = eng.latest_version
+                                            {
+                                                status_badge(
+                                                    ui,
+                                                    &format!("Update: {latest}"),
+                                                    palette.warning,
+                                                );
+                                            }
+                                            status_badge(
+                                                ui,
+                                                eng.install_source.label(),
+                                                match eng.install_source {
+                                                    ComponentInstallSource::MdmManaged => {
+                                                        palette.accent
+                                                    }
+                                                    ComponentInstallSource::NotFound => {
+                                                        palette.text_muted
+                                                    }
+                                                    _ => palette.info,
+                                                },
+                                            );
+                                        });
+
+                                        // Concise single-line summary
+                                        let mut summary = Vec::new();
+                                        if !eng.required_by.is_empty() {
+                                            summary.push(format!(
+                                                "Used by {}",
+                                                eng.required_by.join(", ")
+                                            ));
+                                        }
+                                        if let Some(sz) = eng.size_bytes
+                                            && sz > 0
                                         {
-                                            action = SettingsPageAction::OpenDataDir(
-                                                s.advanced.data_dir.clone(),
+                                            summary.push(format_bytes(sz));
+                                        }
+                                        if let Some(ref prev) = eng.previous_version {
+                                            summary.push(format!("Rollback v{prev}"));
+                                        }
+                                        if !summary.is_empty() {
+                                            ui.add_space(3.0);
+                                            ui.label(
+                                                RichText::new(summary.join("  ·  "))
+                                                    .size(11.5)
+                                                    .color(palette.text_secondary),
                                             );
                                         }
-                                        if secondary_icon_button(
-                                            ui,
-                                            palette,
-                                            IconName::Save,
-                                            "Backup Database...",
-                                        )
-                                        .clicked()
-                                            && let Some(dest) = rfd::FileDialog::new()
-                                                .set_file_name("mdm-backup.db")
-                                                .save_file()
+
+                                        // Only surface paired-binary check when something is wrong.
+                                        if !eng.secondary_binaries_ok
+                                            && let Some(ref sec_st) = eng.secondary_status
                                         {
-                                            action = SettingsPageAction::BackupDatabase(dest);
+                                            ui.label(
+                                                RichText::new(sec_st)
+                                                    .size(11.0)
+                                                    .color(palette.warning),
+                                            );
                                         }
-                                        if secondary_icon_button(
-                                            ui,
-                                            palette,
-                                            IconName::FolderOpen,
-                                            "Restore Database...",
-                                        )
-                                        .clicked()
-                                            && let Some(src) = rfd::FileDialog::new().pick_file()
-                                        {
-                                            action = SettingsPageAction::RestoreDatabase(src);
+
+                                        if let Some(ref err) = eng.error {
+                                            ui.add_space(2.0);
+                                            ui.label(
+                                                RichText::new(err)
+                                                    .size(11.0)
+                                                    .color(palette.danger),
+                                            );
                                         }
-                                        if secondary_icon_button(
-                                            ui,
-                                            palette,
-                                            IconName::FileText,
-                                            "Export Settings JSON...",
-                                        )
-                                        .clicked()
-                                            && let Some(dest) = rfd::FileDialog::new()
-                                                .set_file_name("mdm-settings-backup.json")
-                                                .save_file()
-                                        {
-                                            action = SettingsPageAction::ExportJsonConfig(dest);
+
+                                        if let Some(op) = eng.active_op {
+                                            ui.add_space(6.0);
+                                            ui.horizontal(|ui| {
+                                                Icon::new(IconName::LoaderCircle)
+                                                    .size(14.0)
+                                                    .color(palette.accent)
+                                                    .paint_spinning(ui);
+                                                let label_text = match eng.op_progress {
+                                                    Some(p) if p > 0.0 => format!(
+                                                        "{} ({}%)",
+                                                        op.label(),
+                                                        (p * 100.0).round().clamp(0.0, 100.0)
+                                                            as u32
+                                                    ),
+                                                    _ => op.label().to_string(),
+                                                };
+                                                ui.label(
+                                                    RichText::new(label_text)
+                                                        .size(11.5)
+                                                        .color(palette.accent),
+                                                );
+                                                if matches!(
+                                                    op,
+                                                    ComponentOp::Installing
+                                                        | ComponentOp::Updating
+                                                        | ComponentOp::Repairing
+                                                ) {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if icon_action_button(
+                                                                ui,
+                                                                palette,
+                                                                IconName::X,
+                                                                "Cancel component download",
+                                                                palette.danger,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                action = SettingsPageAction::CancelComponentOp(
+                                                                    eng.kind,
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                            animated_progress_bar(
+                                                ui,
+                                                palette,
+                                                eng.op_progress.unwrap_or(0.35),
+                                                true,
+                                                palette.accent,
+                                                4.0,
+                                            );
                                         }
-                                        if secondary_icon_button(
-                                            ui,
-                                            palette,
-                                            IconName::Clipboard,
-                                            "Export Diagnostics...",
-                                        )
-                                        .clicked()
-                                            && let Some(dest) = rfd::FileDialog::new()
-                                                .set_file_name("mdm-diagnostics.txt")
-                                                .save_file()
-                                        {
-                                            action = SettingsPageAction::ExportDiagnostics(dest);
-                                        }
-                                        if secondary_icon_button(
-                                            ui,
-                                            palette,
-                                            IconName::Trash2,
-                                            "Reset All Settings",
-                                        )
-                                        .clicked()
-                                        {
-                                            reset_requested = true;
-                                            action = SettingsPageAction::ResetDefaults;
-                                        }
+
+                                        ui.add_space(8.0);
+                                        ui.add_enabled_ui(!busy, |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                let install_lbl = if !eng.installed {
+                                                    "Install"
+                                                } else if eng.update_available {
+                                                    "Update"
+                                                } else if eng.install_source
+                                                    != ComponentInstallSource::MdmManaged
+                                                {
+                                                    "Switch to Managed"
+                                                } else {
+                                                    "Reinstall"
+                                                };
+                                                if !eng.installed || eng.update_available {
+                                                    if primary_icon_button(
+                                                        ui,
+                                                        palette,
+                                                        IconName::Download,
+                                                        install_lbl,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        action = SettingsPageAction::InstallOrUpdateComponent(
+                                                            eng.kind,
+                                                        );
+                                                    }
+                                                } else if secondary_icon_button(
+                                                    ui,
+                                                    palette,
+                                                    IconName::Download,
+                                                    install_lbl,
+                                                )
+                                                .clicked()
+                                                {
+                                                    action = SettingsPageAction::InstallOrUpdateComponent(
+                                                        eng.kind,
+                                                    );
+                                                }
+
+                                                if (eng.installed
+                                                    || eng.lifecycle
+                                                        == ComponentLifecycleState::Corrupted)
+                                                    && secondary_icon_button(
+                                                        ui,
+                                                        palette,
+                                                        IconName::RefreshCw,
+                                                        "Repair",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action =
+                                                        SettingsPageAction::RepairComponent(
+                                                            eng.kind,
+                                                        );
+                                                }
+
+                                                if eng.previous_version.is_some()
+                                                    && secondary_icon_button(
+                                                        ui,
+                                                        palette,
+                                                        IconName::History,
+                                                        "Rollback",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action =
+                                                        SettingsPageAction::RollbackComponent(
+                                                            eng.kind,
+                                                        );
+                                                }
+
+                                                let can_uninstall = matches!(
+                                                    eng.install_source,
+                                                    ComponentInstallSource::MdmManaged
+                                                        | ComponentInstallSource::LegacyManaged
+                                                ) || eng.lifecycle
+                                                    == ComponentLifecycleState::Corrupted;
+                                                if can_uninstall
+                                                    && secondary_icon_button(
+                                                        ui,
+                                                        palette,
+                                                        IconName::Trash2,
+                                                        "Uninstall",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action =
+                                                        SettingsPageAction::UninstallComponent(
+                                                            eng.kind,
+                                                        );
+                                                }
+
+                                                if secondary_icon_button(
+                                                    ui,
+                                                    palette,
+                                                    IconName::FolderOpen,
+                                                    "Custom .exe",
+                                                )
+                                                .clicked()
+                                                    && let Some(p) = rfd::FileDialog::new()
+                                                        .add_filter("Executable", &["exe"])
+                                                        .pick_file()
+                                                {
+                                                    set_engine_override(&mut s.engines, eng.kind, Some(p));
+                                                    state.dirty = true;
+                                                }
+
+                                                if has_engine_override(&s.engines, eng.kind)
+                                                    && secondary_icon_button(
+                                                        ui,
+                                                        palette,
+                                                        IconName::X,
+                                                        "Clear Override",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    set_engine_override(&mut s.engines, eng.kind, None);
+                                                    state.dirty = true;
+                                                }
+                                            });
+                                        });
                                     });
-                                },
-                            );
+                                ui.add_space(6.0);
+                            }
+                        },
+                    );
+                }
 
-                            ui.add_space(10.0);
-
-                            settings_group_card(
+                SettingsSection::Advanced => {
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::Power,
+                        "Security & Engine Tuning",
+                        "Low-level options intended for power users",
+                        |ui| {
+                            state.dirty |= toggle_row(
                                 ui,
                                 palette,
-                                IconName::FileText,
-                                "Recent Diagnostics Log (Redacted)",
-                                "Sensitive tokens and proxy passwords are masked automatically",
+                                "Verify TLS certificates",
+                                "Keep enabled for security; disable only for trusted self-signed servers",
+                                &mut s.downloads.verify_tls,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Allow FTP links",
+                                "Permit ftp:// downloads alongside HTTP and HTTPS",
+                                &mut s.advanced.ftp_enabled,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Use .mdm-partial temp extension",
+                                "Rename to the final filename only after transfer & checksum succeed",
+                                &mut s.downloads.use_mdm_partial_extension,
+                            );
+                            setting_row(
+                                ui,
+                                palette,
+                                "Max global connections",
+                                Some("Hard ceiling across all active HTTP tasks (1–128)"),
                                 |ui| {
+                                    state.dirty |= ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut s.downloads.max_concurrent_connections,
+                                            )
+                                            .range(1..=128),
+                                        )
+                                        .changed();
+                                },
+                            );
+                            setting_row(
+                                ui,
+                                palette,
+                                "Filename template",
+                                Some("Tokens: {filename}, {ext}"),
+                                |ui| {
+                                    state.dirty |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut s.downloads.filename_template,
+                                            )
+                                            .desired_width(220.0)
+                                            .hint_text("{filename}.{ext}"),
+                                        )
+                                        .changed();
+                                },
+                            );
+                            setting_row(ui, palette, "HTTP timeouts", None, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Connect (s)")
+                                            .size(11.5)
+                                            .color(palette.text_muted),
+                                    );
+                                    state.dirty |= ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut s.network.connect_timeout_secs,
+                                            )
+                                            .range(5..=120),
+                                        )
+                                        .changed();
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new("Read (s)")
+                                            .size(11.5)
+                                            .color(palette.text_muted),
+                                    );
+                                    state.dirty |= ui
+                                        .add(
+                                            egui::DragValue::new(&mut s.network.read_timeout_secs)
+                                                .range(10..=300),
+                                        )
+                                        .changed();
+                                });
+                            });
+                            setting_row(ui, palette, "Default User-Agent", None, |ui| {
+                                state.dirty |= ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut s.network.user_agent)
+                                            .desired_width(260.0),
+                                    )
+                                    .changed();
+                            });
+                            setting_row(
+                                ui,
+                                palette,
+                                "Extra yt-dlp flags",
+                                Some("Optional CLI args for website downloads"),
+                                |ui| {
+                                    state.dirty |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut s.video.extra_ytdlp_args,
+                                            )
+                                            .desired_width(260.0)
+                                            .hint_text("--sponsorblock-remove sponsor"),
+                                        )
+                                        .changed();
+                                },
+                            );
+                            setting_row(
+                                ui,
+                                palette,
+                                "Local aria2 RPC port",
+                                Some("Bound strictly to 127.0.0.1"),
+                                |ui| {
+                                    state.dirty |= ui
+                                        .add(
+                                            egui::DragValue::new(&mut s.torrent.rpc_port)
+                                                .range(1024..=65535),
+                                        )
+                                        .changed();
+                                },
+                            );
+                            setting_row(
+                                ui,
+                                palette,
+                                "Auto-exit countdown (s)",
+                                Some("Delay before scheduled exit completes"),
+                                |ui| {
+                                    state.dirty |= ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut s.advanced.shutdown_delay_secs,
+                                            )
+                                            .range(3..=120),
+                                        )
+                                        .changed();
+                                },
+                            );
+                        },
+                    );
+
+                    ui.add_space(10.0);
+
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::Save,
+                        "Data, Backups & Reset",
+                        "Back up or restore your database and settings",
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Data directory: {}",
+                                    s.advanced.data_dir.display()
+                                ))
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if secondary_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::ExternalLink,
+                                    "Open Folder",
+                                )
+                                .clicked()
+                                {
+                                    action = SettingsPageAction::OpenDataDir(
+                                        s.advanced.data_dir.clone(),
+                                    );
+                                }
+                                if secondary_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::Save,
+                                    "Backup DB...",
+                                )
+                                .clicked()
+                                    && let Some(dest) = rfd::FileDialog::new()
+                                        .set_file_name("mdm-backup.db")
+                                        .save_file()
+                                {
+                                    action = SettingsPageAction::BackupDatabase(dest);
+                                }
+                                if secondary_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::FolderOpen,
+                                    "Restore DB...",
+                                )
+                                .clicked()
+                                    && let Some(src) = rfd::FileDialog::new().pick_file()
+                                {
+                                    action = SettingsPageAction::RestoreDatabase(src);
+                                }
+                                if secondary_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::FileText,
+                                    "Export JSON...",
+                                )
+                                .clicked()
+                                    && let Some(dest) = rfd::FileDialog::new()
+                                        .set_file_name("mdm-settings-backup.json")
+                                        .save_file()
+                                {
+                                    action = SettingsPageAction::ExportJsonConfig(dest);
+                                }
+                                if secondary_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::Clipboard,
+                                    "Export Diagnostics...",
+                                )
+                                .clicked()
+                                    && let Some(dest) = rfd::FileDialog::new()
+                                        .set_file_name("mdm-diagnostics.txt")
+                                        .save_file()
+                                {
+                                    action = SettingsPageAction::ExportDiagnostics(dest);
+                                }
+                            });
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if state.confirm_reset {
+                                    ui.label(
+                                        RichText::new("Reset all preferences to defaults?")
+                                            .size(12.0)
+                                            .color(palette.danger),
+                                    );
+                                    if danger_icon_button(
+                                        ui,
+                                        palette,
+                                        IconName::Trash2,
+                                        "Confirm Reset",
+                                    )
+                                    .clicked()
+                                    {
+                                        state.confirm_reset = false;
+                                        reset_requested = true;
+                                        action = SettingsPageAction::ResetDefaults;
+                                    }
+                                    if secondary_icon_button(ui, palette, IconName::X, "Cancel")
+                                        .clicked()
+                                    {
+                                        state.confirm_reset = false;
+                                    }
+                                } else if danger_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::Trash2,
+                                    "Reset All Settings",
+                                )
+                                .clicked()
+                                {
+                                    state.confirm_reset = true;
+                                }
+                            });
+                        },
+                    );
+
+                    ui.add_space(10.0);
+
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::FileText,
+                        "Diagnostics Log",
+                        "Redacted runtime events (tokens and passwords are hidden automatically)",
+                        |ui| {
+                            setting_row(ui, palette, "Log verbosity", None, |ui| {
+                                egui::ComboBox::from_id_salt("set_log_level")
+                                    .selected_text(&s.advanced.log_level)
+                                    .show_ui(ui, |ui| {
+                                        for lvl in ["trace", "debug", "info", "warn", "error"] {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut s.advanced.log_level,
+                                                    lvl.to_string(),
+                                                    lvl,
+                                                )
+                                                .changed()
+                                            {
+                                                state.dirty = true;
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.add_space(4.0);
+                            Frame::new()
+                                .fill(palette.bg_input)
+                                .stroke(Stroke::new(1.0, palette.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
                                     egui::ScrollArea::vertical()
                                         .id_salt("settings_diag_log_scroll")
-                                        .max_height(200.0)
+                                        .max_height(190.0)
                                         .show(ui, |ui| {
                                             if recent_logs.is_empty() {
                                                 ui.label(
-                                                    RichText::new("No diagnostic entries recorded yet.")
-                                                        .size(11.5)
-                                                        .color(palette.text_muted),
+                                                    RichText::new(
+                                                        "No diagnostic entries recorded yet.",
+                                                    )
+                                                    .size(11.5)
+                                                    .color(palette.text_muted),
                                                 );
                                             } else {
-                                                for line in recent_logs.iter().rev().take(80).rev() {
+                                                for line in recent_logs.iter().rev().take(80).rev()
+                                                {
                                                     ui.label(
                                                         RichText::new(line)
                                                             .monospace()
@@ -1904,11 +2050,12 @@ pub fn render_settings_page(
                                                 }
                                             }
                                         });
-                                },
-                            );
-                        }
-                    }
-            ui.add_space(12.0);
+                                });
+                        },
+                    );
+                }
+            }
+            ui.add_space(16.0);
         });
 
     if reset_requested {
@@ -1916,6 +2063,84 @@ pub fn render_settings_page(
     }
 
     action
+}
+
+fn has_engine_override(engines: &mdm_models::EngineSettings, kind: ManagedEngineKind) -> bool {
+    match kind {
+        ManagedEngineKind::YtDlp => engines.ytdlp_path.is_some(),
+        ManagedEngineKind::Aria2 => engines.aria2_path.is_some(),
+        ManagedEngineKind::Ffmpeg => engines.ffmpeg_path.is_some(),
+        ManagedEngineKind::Deno => engines.deno_path.is_some(),
+    }
+}
+
+fn set_engine_override(
+    engines: &mut mdm_models::EngineSettings,
+    kind: ManagedEngineKind,
+    path: Option<PathBuf>,
+) {
+    match kind {
+        ManagedEngineKind::YtDlp => engines.ytdlp_path = path,
+        ManagedEngineKind::Aria2 => engines.aria2_path = path,
+        ManagedEngineKind::Ffmpeg => engines.ffmpeg_path = path,
+        ManagedEngineKind::Deno => engines.deno_path = path,
+    }
+}
+
+fn rail_group_label(ui: &mut Ui, palette: &MdmPalette, text: &str) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(text)
+                .size(10.5)
+                .strong()
+                .color(palette.text_muted),
+        );
+    });
+    ui.add_space(4.0);
+}
+
+fn rail_item(
+    ui: &mut Ui,
+    palette: &MdmPalette,
+    sec: SettingsSection,
+    selected: bool,
+    warning_count: Option<usize>,
+) -> bool {
+    let fill = if selected {
+        palette.accent_soft
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if selected {
+        palette.accent
+    } else {
+        palette.text_secondary
+    };
+    let resp = Frame::new()
+        .fill(fill)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                Icon::new(sec.icon()).size(16.0).color(fg).paint(ui);
+                ui.add_space(4.0);
+                ui.label(RichText::new(sec.label()).size(13.0).color(fg));
+                if let Some(count) = warning_count {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        status_badge(ui, &count.to_string(), palette.warning);
+                    });
+                }
+            });
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.add_space(2.0);
+    resp.clicked()
 }
 
 fn settings_group_card(
@@ -1939,7 +2164,7 @@ fn settings_group_card(
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(title)
-                            .size(14.5)
+                            .size(14.0)
                             .strong()
                             .color(palette.text_primary),
                     );
@@ -1953,19 +2178,25 @@ fn settings_group_card(
             });
             ui.add_space(8.0);
             ui.separator();
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             add_contents(ui);
         });
 }
 
-fn setting_row(ui: &mut Ui, palette: &MdmPalette, label: &str, control: impl FnOnce(&mut Ui)) {
+fn setting_row(
+    ui: &mut Ui,
+    palette: &MdmPalette,
+    label: &str,
+    hint: Option<&str>,
+    control: impl FnOnce(&mut Ui),
+) {
     let row_w = ui.available_width().max(220.0);
-    let label_w = (row_w * 0.48).clamp(140.0, 340.0);
+    let label_w = (row_w * 0.45).clamp(130.0, 320.0);
     ui.allocate_ui_with_layout(
         vec2(row_w, 0.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            ui.set_min_height(26.0);
+            ui.set_min_height(28.0);
             ui.allocate_ui_with_layout(
                 vec2(label_w, 0.0),
                 egui::Layout::top_down(egui::Align::LEFT),
@@ -1976,12 +2207,52 @@ fn setting_row(ui: &mut Ui, palette: &MdmPalette, label: &str, control: impl FnO
                         )
                         .wrap(),
                     );
+                    if let Some(h) = hint {
+                        ui.add(
+                            egui::Label::new(RichText::new(h).size(11.0).color(palette.text_muted))
+                                .wrap(),
+                        );
+                    }
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
         },
     );
-    ui.add_space(4.0);
+    ui.add_space(6.0);
+}
+
+fn speed_limit_row(ui: &mut Ui, palette: &MdmPalette, label: &str, kb_input: &mut String) -> bool {
+    let mut changed = false;
+    let parsed_kb = kb_input.trim().parse::<u64>().unwrap_or(0);
+    let preview = if parsed_kb == 0 {
+        "Unlimited".to_string()
+    } else if parsed_kb >= 1024 {
+        format!("= {:.1} MB/s", parsed_kb as f64 / 1024.0)
+    } else {
+        format!("= {parsed_kb} KB/s")
+    };
+    setting_row(
+        ui,
+        palette,
+        label,
+        Some("KB/s — enter 0 for unlimited"),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(preview).size(11.5).color(palette.text_muted));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(kb_input)
+                            .desired_width(96.0)
+                            .hint_text("0"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        },
+    );
+    changed
 }
 
 fn toggle_row(
@@ -2021,8 +2292,8 @@ fn toggle_row(
 fn path_row(ui: &mut Ui, palette: &MdmPalette, label: &str, path: &mut PathBuf) -> bool {
     let mut changed = false;
     let row_w = ui.available_width().max(260.0);
-    let label_w = (row_w * 0.36).clamp(110.0, 240.0);
-    let input_w = (row_w * 0.44).clamp(150.0, 270.0);
+    let label_w = (row_w * 0.34).clamp(100.0, 220.0);
+    let input_w = (row_w * 0.44).clamp(140.0, 270.0);
     ui.allocate_ui_with_layout(
         vec2(row_w, 0.0),
         egui::Layout::left_to_right(egui::Align::Center),
@@ -2062,6 +2333,6 @@ fn path_row(ui: &mut Ui, palette: &MdmPalette, label: &str, path: &mut PathBuf) 
             });
         },
     );
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     changed
 }

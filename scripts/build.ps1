@@ -37,10 +37,16 @@ Write-Host "Running workspace tests..."
 cargo test --workspace
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+$cargoToml = Get-Content "Cargo.toml" -Raw
+$appVer = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "1.0.1" }
+
 if ($Release) {
     Write-Host "Building release binary..."
     cargo build --release -p mdm-app
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $portableOut = "target\release\mdm-portable-v$appVer.exe"
+    Copy-Item -Force "target\release\mdm.exe" $portableOut
+    Write-Host "Copied portable binary to $portableOut"
 }
 
 if ($Installer) {
@@ -53,13 +59,7 @@ if ($Installer) {
     ) | Where-Object { $_ -and (Test-Path $_) }
     $iscc = $isccCandidates | Select-Object -First 1
     if ($iscc) {
-        $cargoToml = Get-Content "Cargo.toml" -Raw
-        if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
-            $appVer = $Matches[1]
-            & $iscc "/DMyAppVersion=$appVer" "installer\mdm.iss"
-        } else {
-            & $iscc "installer\mdm.iss"
-        }
+        & $iscc "/DMyAppVersion=$appVer" "installer\mdm.iss"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } else {
         Write-Warning "Inno Setup 6 (ISCC.exe) not found. Skipping installer compilation."

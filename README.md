@@ -153,10 +153,10 @@ cargo test -p mdm-database --test database_tests
 # Run tests via the helper script
 .\scripts\build.ps1
 
-# Run tests + build release binary (target\release\mdm.exe)
+# Run tests + build release binary (target\release\mdm.exe & mdm-portable-v1.0.1.exe)
 .\scripts\build.ps1 -Release
 
-# Run tests + release build + compile Inno Setup installer (target\installer\MaskDownloadManager-Setup-1.0.0.exe)
+# Run tests + release build + compile Inno Setup installer (target\installer\mdm-installer-v1.0.1.exe)
 .\scripts\build.ps1 -Release -Installer
 
 # Manually compile the Inno Setup installer after a release build
