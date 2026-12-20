@@ -1,0 +1,51 @@
+name: Bug report
+description: Report a crash, download failure, or UI issue in Mask Download Manager
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: MDM Version
+      description: Found in Settings -> About (e.g. 1.1.0)
+      placeholder: "1.1.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows Version
+      placeholder: "Windows 11 24H2 (x64)"
+    validations:
+      required: true
+  - type: dropdown
+    id: install_type
+    attributes:
+      label: Installation Type
+      options:
+        - Installer (mdm-installer-v*.exe)
+        - Portable (mdm-portable-v*.exe)
+        - Built from source
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See error ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs / error message (optional)
+      description: Export via Settings -> Advanced -> Export Diagnostics (secrets are automatically redacted).
+      render: text

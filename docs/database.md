@@ -26,7 +26,7 @@ Managed by versioned migrations in [`crates/mdm-database/src/migrations/`](../cr
 | `schedules` | Persisted `ScheduleRule` definitions (`id`, action, repeat mode, local time, bandwidth cap, `next_run_at`, enabled state) |
 | `categories` | Automatic file categorization rules, extension lists, and target folders |
 | `settings` | Persisted `AppSettings` and `QueueConfig` JSON blobs |
-| `history` | Indexed finished/removed task history optimized for 100,000+ rows (`finished_at`, `engine`, `final_status`, searchable name/URL) |
+| `history` | Indexed finished/removed task history optimized for 100,000+ rows (`finished_at`, `engine`, `final_status`, searchable name/URL) backed by `history_fts` trigram FTS5 |
 | `events` | Per-task diagnostic lifecycle log events |
 | `engine_versions` | Discovered binary paths, install source, semantic versions, and last health check results for `yt-dlp`, `ffmpeg`, `aria2`, and `deno` |
 
@@ -35,11 +35,12 @@ Managed by versioned migrations in [`crates/mdm-database/src/migrations/`](../cr
 ## Security, Backup & Crash Recovery
 
 - **DPAPI Credential Protection** (`credentials.rs`):
-  - HTTP passwords, `Authorization` headers, cookies, and global proxy passwords are encrypted using Windows DPAPI (`CryptProtectData` with `dpapi:v1:` prefix) before hitting SQLite.
+  - HTTP passwords, `Authorization` headers, cookies, and global proxy passwords are encrypted using Windows DPAPI (`CryptProtectData` with `dpapi:v2:` prefix and application entropy; legacy `dpapi:v1:` read fallback only) before hitting SQLite.
+  - Plaintext and `b64:v1:` downgrades are strictly rejected.
   - `AppSettings::redacted_for_backup()` and diagnostics scrub all encrypted blobs and credentials before export.
 - **Safe Backup & Restore** (`lib.rs`):
-  - `backup_to(dest)` uses parameterized SQLite `VACUUM INTO ?1` to write a consistent snapshot to a temporary `.tmp` file first, then moves it atomically to the destination (handling paths containing apostrophes and special characters safely).
-  - `restore_from(src)` verifies that the source SQLite file contains required tables (`downloads` and `settings`) before replacing the active database, and `DownloadManager::restore_database` reloads live tasks, settings, and schedules into memory immediately.
+  - `backup_to(dest)` uses parameterized SQLite `VACUUM INTO ?1` to write a consistent snapshot to a temporary `.tmp` file first, then atomically replaces the destination via `MoveFileExW` (handling paths containing apostrophes and special characters safely).
+  - `restore_from(src)` verifies the source SQLite file read-only before replacing the active database (with a rollback snapshot), and `DownloadManager::restore_database` reloads live tasks, settings, and schedules into memory immediately.
 - **Crash Recovery**:
   - On startup, `recover_interrupted_tasks` transitions any mid-flight active tasks (`extracting`, `preparing`, `downloading`, `resuming`, `verifying`, `post_processing`, `pausing`) safely into `paused` so they can resume cleanly without data loss.
 - **Background Batch Persistence**:

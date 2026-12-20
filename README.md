@@ -2,6 +2,13 @@
 
 A fast, lightweight, native Windows desktop download manager written in Rust using `egui` / `eframe`, Tokio, SQLite (`rusqlite`), and managed `yt-dlp`, `FFmpeg`, `aria2`, and `Deno` runtime engines.
 
+[![Latest Release](https://img.shields.io/github/v/release/ggmask/mdm)](https://github.com/ggmask/mdm/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-blue.svg)](#prerequisites)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ggmask-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ggmask)
+
+> **Download:** Grab the latest installer (`mdm-installer-v*.exe`) or portable binary (`mdm-portable-v*.exe`) from [GitHub Releases](https://github.com/ggmask/mdm/releases/latest).
+
 ---
 
 ## Screenshots
@@ -23,7 +30,7 @@ A fast, lightweight, native Windows desktop download manager written in Rust usi
 ## Features
 
 ### Direct HTTP / HTTPS / FTP Engine
-- **Segmented Multi-Connection Transfers**: Splits eligible `Accept-Ranges: bytes` files (`>= 512 KiB`) across 1–32 concurrent connections with Windows `FSCTL_SET_SPARSE` allocation and 128 KiB buffered positional I/O.
+- **Segmented Multi-Connection Transfers**: Splits eligible `Accept-Ranges: bytes` files (`>= 512 KiB`) across 1–32 concurrent connections with Windows `FSCTL_SET_SPARSE` allocation and 512 KiB buffered positional I/O.
 - **Automatic Fallback & Strict Resume**: Falls back cleanly to single-stream downloads when servers ignore `Range` requests; enforces strong `ETag` / `Last-Modified` validation on resume and detects premature EOF cleanly without infinite retries.
 - **Integrity & Post-Processing**: Optional SHA-256 checksum verification (`Verifying` stage + on-demand verification in Inspector), `.mdm-partial` atomic rename, category routing rules, filename templates (`{filename}`, `{ext}`, etc.), duplicate handling (`AutoRename`, `Ask`, `Skip`, `Overwrite`), and optional automatic `.zip` extraction.
 - **Refresh Expired Links**: Update expired URLs, referers, cookies, or authorization headers in-place without losing existing segment progress.
@@ -38,15 +45,17 @@ A fast, lightweight, native Windows desktop download manager written in Rust usi
 - **Pre-Download Bencode Inspection**: Parses `.torrent` files directly in Rust for instant file previews, selective file toggling (including live `aria2.changeOption` updates), and executable-content warnings.
 
 ### Queue, Scheduler & Desktop Experience
-- **10 Dedicated Views**: Dashboard (live speed graph + stats), All Downloads, Directs, Websites, Torrents, Queue, Scheduler, Completed, Failed, and Settings.
+- **10 Dedicated Views**: Dashboard (live speed graph + 1-second smoothed speedometer + stats), All Downloads, Directs, Websites, Torrents, Queue, Scheduler, Completed, Failed, and a streamlined 9-tab Settings page (`General`, `Downloads`, `Video & Audio`, `Torrents`, `Network`, `Appearance`, `Components`, `Advanced`, `About`).
+- **Complete Cancel Controls**: Individual Cancel buttons on rows, context menus, and the Inspector panel, plus **Cancel All Active** (dashboard, All Downloads, system tray), per-engine Cancel All, per-queue Cancel Active, and Cancel buttons for in-flight component/app-update downloads.
+- **Built-in GitHub Self-Updater**: Check for new versions directly from **Settings → About**, view release notes, and download & launch verified installer or portable updates.
 - **Recurring & One-Shot Scheduler**: Automate start/pause queues or bandwidth-limited windows on local schedules.
 - **Opt-In Clipboard Monitor**: Classifies direct HTTP/video/magnet URLs with domain ignore lists and prompt/auto-add rules.
-- **Native System Integration**: Windows system tray (`--minimized` startup support), coalesced toast notifications, DPAPI credential protection, live light/dark/system themes with 5 accent palettes, database backup/restore, and redacted diagnostics export.
+- **Native System Integration**: Single-instance Windows guard, embedded app icon & version metadata, system tray (`--minimized` startup support), coalesced toast notifications, DPAPI credential protection, live light/dark/system themes with 5 accent palettes, database backup/restore, and redacted diagnostics export.
 
 ### Security & Hardening
-- **SSRF & DNS-Rebinding Guard**: `SafeDnsResolver` validates resolved IPs to block loopback, private, link-local, and cloud-metadata endpoints (`metadata.google.internal`, `metadata.goog`, `instance-data`), and strips `Authorization`/`Cookie` headers across cross-origin redirects.
-- **Windows DPAPI Encryption**: Encrypts stored HTTP passwords, auth headers, cookies, and proxy credentials (`dpapi:v1:`) at rest and redacts secrets from logs and backup bundles.
-- **Verified Component Downloads**: Downloads third-party engines only from allowlisted official GitHub repositories with mandatory SHA-256 verification, ZIP-slip traversal checks, ZIP entry caps, and PE header verification.
+- **SSRF & DNS-Rebinding Guard**: `SafeDnsResolver` validates resolved IPs (including RFC 6052 NAT64 `64:ff9b::/96` unwrapping with IPv4-first ordering) to block loopback, private, link-local, and cloud-metadata endpoints (`metadata.google.internal`, `metadata.goog`, `instance-data`), and strips `Authorization`/`Cookie` headers across cross-origin redirects.
+- **Windows DPAPI Encryption**: Encrypts stored HTTP passwords, auth headers, cookies, and proxy credentials (`dpapi:v2:` with entropy and legacy `dpapi:v1:` read fallback) at rest and redacts secrets from logs and backup bundles.
+- **Verified Component & App Updates**: Downloads third-party engines and app updates only over HTTPS from allowlisted official GitHub hosts with `max_tls_version(TLS 1.2)` (for NAT64 IPv6 compatibility), SHA-256 verification, ZIP-slip / ZIP64 checks, entry caps, and PE x64 header validation.
 
 ---
 
@@ -54,10 +63,10 @@ A fast, lightweight, native Windows desktop download manager written in Rust usi
 
 | Crate | Path | Responsibility |
 | --- | --- | --- |
-| `mdm-app` | [`app/`](app/) | Windows GUI entrypoint (`mdm.exe`), tracing initialization, Tokio runtime bootstrap, `--minimized` handling |
+| `mdm-app` | [`app/`](app/) | Windows GUI entrypoint (`mdm.exe`), single-instance guard, embedded icon/`VERSIONINFO`, tracing, Tokio bootstrap, CLI flags (`--minimized`, `--data-dir`, `--downloads-dir`, `--help`, `--version`) |
 | `mdm-models` | [`crates/mdm-models/`](crates/mdm-models/) | Pure domain models, `DownloadState` transitions, `AppSettings`, `ScheduleRule`, `StructuredError` |
-| `mdm-database` | [`crates/mdm-database/`](crates/mdm-database/) | SQLite WAL persistence, migrations, repositories, DPAPI credentials, `VACUUM INTO` backup/restore |
-| `mdm-engines` | [`crates/mdm-engines/`](crates/mdm-engines/) | `HttpEngine`, `YtDlpEngine`, `Aria2Engine`, bencode parser, security/SSRF guards, component updater |
+| `mdm-database` | [`crates/mdm-database/`](crates/mdm-database/) | SQLite WAL persistence, transactional migrations (with trigram FTS5 history), repositories, DPAPI v2 credentials, `VACUUM INTO` backup/restore |
+| `mdm-engines` | [`crates/mdm-engines/`](crates/mdm-engines/) | `HttpEngine`, `YtDlpEngine`, `Aria2Engine`, bencode parser, security/SSRF guards, component manager, GitHub app self-updater (`app_update.rs`) |
 | `mdm-core` | [`crates/mdm-core/`](crates/mdm-core/) | `DownloadManager`, `QueueManager`, `Scheduler`, `ClipboardMonitor`, `NotificationManager`, `EventBus`, diagnostics |
 | `mdm-ui` | [`crates/mdm-ui/`](crates/mdm-ui/) | Native `egui` / `eframe` UI, vector icons, speed charts, modals, settings UI, system tray |
 
@@ -153,14 +162,15 @@ cargo test -p mdm-database --test database_tests
 # Run tests via the helper script
 .\scripts\build.ps1
 
-# Run tests + build release binary (target\release\mdm.exe & mdm-portable-v1.0.1.exe)
+# Run tests + build release binary (target\release\mdm.exe & mdm-portable-v1.1.0.exe)
 .\scripts\build.ps1 -Release
 
-# Run tests + release build + compile Inno Setup installer (target\installer\mdm-installer-v1.0.1.exe)
+# Run tests + release build + compile Inno Setup installer (target\installer\mdm-installer-v1.1.0.exe)
 .\scripts\build.ps1 -Release -Installer
 
 # Manually compile the Inno Setup installer after a release build
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\mdm.iss
+# (Or if installed per-user: & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\mdm.iss)
 
 # Generate and open local Rustdoc API documentation
 cargo doc --workspace --no-deps --open
@@ -174,9 +184,20 @@ By default on Windows, MDM stores application data inside `directories::ProjectD
 
 - `mdm.db` — SQLite database (WAL mode) for tasks, segments, schedules, history, and encrypted secrets
 - `config.toml` — Mirrored human-readable non-secret settings
-- `engines\` — MDM-managed binaries (`yt-dlp.exe`, `ffmpeg.exe`, `ffprobe.exe`, `aria2c.exe`, `deno.exe`)
+- `components\` — MDM-managed versioned binaries (`yt-dlp.exe`, `ffmpeg.exe`, `ffprobe.exe`, `aria2c.exe`, `deno.exe`)
 - `logs\` — Rolling redacted diagnostic logs
 - Downloaded files default to the user's Windows Downloads folder (`%USERPROFILE%\Downloads`) organized into category subfolders when auto-categorization is enabled.
+
+---
+
+## Support & Contributing
+
+If you find Mask Download Manager useful, consider supporting its development:
+
+- ☕ **[Buy Me a Coffee](https://buymeacoffee.com/ggmask)**
+- ⭐ Star the repository on [GitHub](https://github.com/ggmask/mdm)
+- 🐛 Report bugs or request features via [GitHub Issues](https://github.com/ggmask/mdm/issues)
+- 🛠️ Pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ---
 

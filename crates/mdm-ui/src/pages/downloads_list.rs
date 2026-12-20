@@ -97,11 +97,11 @@ pub fn render_downloads_list(
         .collect();
 
     // Header
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(title)
-                    .size(22.0)
+                    .size(18.5)
                     .strong()
                     .color(palette.text_primary),
             );
@@ -175,16 +175,17 @@ pub fn render_downloads_list(
     }
 
     // Search + Secondary Filters
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         Icon::new(IconName::Search)
-            .size(15.0)
+            .size(14.0)
             .color(palette.text_muted)
             .paint(ui);
+        let search_w = (ui.available_width() * 0.34).clamp(160.0, 260.0);
         ui.add(
             egui::TextEdit::singleline(&mut filter.search)
-                .desired_width(245.0)
-                .min_size(vec2(245.0, 30.0))
-                .margin(egui::Margin::symmetric(10, 6))
+                .desired_width(search_w)
+                .min_size(vec2(search_w, 26.0))
+                .margin(egui::Margin::symmetric(8, 4))
                 .hint_text("Search by filename or URL..."),
         );
 

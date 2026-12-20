@@ -25,17 +25,17 @@ pub fn render_dashboard_page(
 ) -> DashboardAction {
     let mut action = DashboardAction::None;
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.vertical(|ui| {
             ui.label(
                 RichText::new("Dashboard")
-                    .size(22.0)
+                    .size(18.5)
                     .strong()
                     .color(palette.text_primary),
             );
             ui.label(
-                RichText::new("Live throughput, active transfers, and component health overview")
-                    .size(12.5)
+                RichText::new("Live throughput, active transfers, and component health")
+                    .size(11.5)
                     .color(palette.text_muted),
             );
         });
@@ -51,48 +51,91 @@ pub fn render_dashboard_page(
         });
     });
 
-    ui.add_space(12.0);
+    ui.add_space(8.0);
 
     let s = &snap.stats;
-    ui.columns(4, |cols| {
-        stat_card(
-            &mut cols[0],
-            palette,
-            "Active Transfers",
-            &s.active_count.to_string(),
-            Some(&format!("{} queued", s.queued_count)),
-            palette.accent,
-        );
-        stat_card(
-            &mut cols[1],
-            palette,
-            "Download Speed",
-            &format_speed(s.current_download_bps),
-            Some(&format!(
-                "Peak {}",
-                format_speed(s.session_peak_download_bps)
-            )),
-            palette.accent,
-        );
-        stat_card(
-            &mut cols[2],
-            palette,
-            "Upload Speed",
-            &format_speed(s.current_upload_bps),
-            Some(&format!("Peak {}", format_speed(s.session_peak_upload_bps))),
-            palette.info,
-        );
-        stat_card(
-            &mut cols[3],
-            palette,
-            "Completed",
-            &s.completed_count.to_string(),
-            Some(&format!("{} saved", format_bytes(s.total_downloaded_bytes))),
-            palette.success,
-        );
-    });
+    if ui.available_width() >= 680.0 {
+        ui.columns(4, |cols| {
+            stat_card(
+                &mut cols[0],
+                palette,
+                "Active Transfers",
+                &s.active_count.to_string(),
+                Some(&format!("{} queued", s.queued_count)),
+                palette.accent,
+            );
+            stat_card(
+                &mut cols[1],
+                palette,
+                "Download Speed",
+                &format_speed(s.current_download_bps),
+                Some(&format!(
+                    "Peak {}",
+                    format_speed(s.session_peak_download_bps)
+                )),
+                palette.accent,
+            );
+            stat_card(
+                &mut cols[2],
+                palette,
+                "Upload Speed",
+                &format_speed(s.current_upload_bps),
+                Some(&format!("Peak {}", format_speed(s.session_peak_upload_bps))),
+                palette.info,
+            );
+            stat_card(
+                &mut cols[3],
+                palette,
+                "Completed",
+                &s.completed_count.to_string(),
+                Some(&format!("{} saved", format_bytes(s.total_downloaded_bytes))),
+                palette.success,
+            );
+        });
+    } else {
+        ui.columns(2, |cols| {
+            stat_card(
+                &mut cols[0],
+                palette,
+                "Active Transfers",
+                &s.active_count.to_string(),
+                Some(&format!("{} queued", s.queued_count)),
+                palette.accent,
+            );
+            stat_card(
+                &mut cols[1],
+                palette,
+                "Download Speed",
+                &format_speed(s.current_download_bps),
+                Some(&format!(
+                    "Peak {}",
+                    format_speed(s.session_peak_download_bps)
+                )),
+                palette.accent,
+            );
+        });
+        ui.add_space(6.0);
+        ui.columns(2, |cols| {
+            stat_card(
+                &mut cols[0],
+                palette,
+                "Upload Speed",
+                &format_speed(s.current_upload_bps),
+                Some(&format!("Peak {}", format_speed(s.session_peak_upload_bps))),
+                palette.info,
+            );
+            stat_card(
+                &mut cols[1],
+                palette,
+                "Completed",
+                &s.completed_count.to_string(),
+                Some(&format!("{} saved", format_bytes(s.total_downloaded_bytes))),
+                palette.success,
+            );
+        });
+    }
 
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
     network_speed_graph(
         ui,
@@ -105,15 +148,25 @@ pub fn render_dashboard_page(
 
     ui.add_space(10.0);
 
-    // Engine Health Strip
+    // Engine Health Strip (clean header + wrapped badges so nothing ever overlaps on narrow screens)
     section_card(ui, palette, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Engine & Runtime Health")
-                    .size(13.5)
+                    .size(13.0)
                     .strong()
                     .color(palette.text_primary),
             );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if secondary_icon_button(ui, palette, IconName::Settings, "Manage Components")
+                    .clicked()
+                {
+                    action = DashboardAction::OpenComponentsSettings;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
             for eng in &snap.engines {
                 let ok = eng.healthy && eng.secondary_binaries_ok;
                 let col = if ok {
@@ -130,13 +183,6 @@ pub fn render_dashboard_page(
                 };
                 status_badge(ui, &label, col);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if secondary_icon_button(ui, palette, IconName::Settings, "Manage Components")
-                    .clicked()
-                {
-                    action = DashboardAction::OpenComponentsSettings;
-                }
-            });
         });
     });
 

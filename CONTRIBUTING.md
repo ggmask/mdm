@@ -5,7 +5,7 @@ Thank you for your interest in contributing to Mask Download Manager!
 ## Development Setup
 
 1. Install **Rust** (stable toolchain, Edition 2024 / Rust 1.88+ targeting `x86_64-pc-windows-msvc`).
-2. Install **Visual Studio Build Tools** with the C++ desktop workload and Windows 10/11 SDK.
+2. Install **Visual Studio Build Tools** with the C++ desktop workload and Windows 10/11 SDK (`rc.exe` is required by `app/build.rs` to embed the Windows icon and version info).
 3. Clone the repository and configure your shell environment if Git for Windows' MSYS `link.exe` precedes MSVC `link.exe` in `PATH` (see [README.md](README.md#windows-msvc-linker-environment)).
 
 ## Quality Gates

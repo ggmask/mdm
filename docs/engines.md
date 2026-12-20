@@ -15,7 +15,7 @@ Located in [`crates/mdm-engines/src/http/mod.rs`](../crates/mdm-engines/src/http
 - **Segmented Multi-Connection Downloads**:
   - Files with `Accept-Ranges: bytes` and size `>= 512 KiB` are split into 1–32 non-overlapping `DownloadSegment` byte ranges.
   - Verifies `HTTP 206 Partial Content` and `Content-Range` consistency per segment; falls back cleanly to single-connection streaming if a server ignores `Range`.
-  - Pre-allocates `.mdm-partial` files with Windows `FSCTL_SET_SPARSE` before `set_len`, opens without `.truncate(true)`, and batches writes via a 128 KiB buffer (`WRITE_BUFFER_BYTES`) before `seek_write`.
+  - Pre-allocates `.mdm-partial` files with Windows `FSCTL_SET_SPARSE` before `set_len`, opens without `.truncate(true)`, and batches writes via a 512 KiB buffer (`WRITE_BUFFER_BYTES`) before `seek_write`.
   - Guards against premature EOF infinite loops in both segmented and single-stream workers using bounded retry tracking.
 - **Resume Validation & Completion**:
   - `validators_match` verifies `total_size` and strong `ETag` / `Last-Modified` validators on resume (weak `W/` ETags or missing validators restart from byte 0 to prevent file corruption).
@@ -49,7 +49,7 @@ Located in [`crates/mdm-engines/src/aria2/mod.rs`](../crates/mdm-engines/src/ari
 - **Pure-Rust Bencode Pre-Inspection**: Parses `.torrent` files directly in `bencode.rs` (with `MAX_BENCODE_DEPTH = 64` recursion limit and overflow-checked indexing) to show file lists, total size, trackers, and executable-file warnings before adding a task.
 - **HTTP `.torrent` Preview Protection**: Fetching remote `.torrent` files uses `SafeDnsResolver` + `send_with_safe_redirects`.
 - **Isolated Localhost JSON-RPC Daemon**:
-  - Spawns `aria2c.exe` bound strictly to `127.0.0.1` (`--rpc-listen-all=false`) authenticated with a per-session random `--rpc-secret`.
+  - Spawns `aria2c.exe` bound strictly to `127.0.0.1` (`--rpc-listen-all=false`) authenticated with a per-session random `--rpc-secret` passed via stdin (`--conf-path=-`) so secrets never appear on the command line.
   - Passes `--bt-load-saved-metadata=true`, `--bt-remove-unselected-file=true`, `--rpc-save-upload-metadata=true`, and optional global proxy flags (`--all-proxy*`).
   - Kills unresponsive daemon children if RPC readiness times out.
 - **Interactive Control**:
@@ -68,4 +68,13 @@ Located in [`crates/mdm-engines/src/components/`](../crates/mdm-engines/src/comp
   - **FFmpeg & FFprobe** (`GyanD/codexffmpeg`) — ZIP archive + `.sha256` verification
   - **aria2** (`aria2/aria2`) — ZIP archive + pinned SHA-256 digest
   - **Deno** (`denoland/deno`) — ZIP archive + `.sha256sum` verification
-- Every archive download enforces host/URL allowlists, verifies SHA-256 digests, checks PE headers (`e_lfanew` + `PE\0\0`), guards against ZIP-slip path traversal, rejects multi-disk ZIPs, enforces `MAX_ZIP_ENTRIES = 10,000`, and supports atomic install, update, rollback, repair, and uninstall.
+- Every archive download uses `max_tls_version(TLS 1.2)` with IPv4-first `SafeDnsResolver` (NAT64 `64:ff9b::/96` compatible), enforces host/URL allowlists, verifies SHA-256 digests (preferring inline API `digest` and supporting PowerShell `Get-FileHash` manifests), checks PE x64 headers (`e_lfanew` + `PE\0\0`), guards against ZIP-slip path traversal and ZIP64, rejects multi-disk ZIPs, enforces `MAX_ZIP_ENTRIES = 10,000`, supports `CancellationToken` cancellation, and supports atomic install, update, rollback, repair, and uninstall.
+
+---
+
+## 5. Built-in App Self-Updater (`app_update.rs`)
+
+Located in [`crates/mdm-engines/src/app_update.rs`](../crates/mdm-engines/src/app_update.rs):
+
+- Checks `https://api.github.com/repos/ggmask/mdm/releases/latest` using the same hardened GitHub HTTP client (`SafeDnsResolver` + `max_tls_version(TLS 1.2)`).
+- Selects standardized `mdm-installer-v*.exe` and `mdm-portable-v*.exe` release assets, streams downloads with cancellation and progress reporting, verifies optional GitHub SHA-256 `digest` and PE x64 headers, and atomically finalizes files before launching the installer or revealing the portable binary.

@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2};
-use mdm_core::{ManagerSnapshot, protect_secret};
+use mdm_core::{
+    AppUpdateAsset, AppUpdateInfo, BUY_ME_A_COFFEE_URL, ISSUES_URL, ManagerSnapshot, RELEASES_URL,
+    REPO_URL, is_likely_installed_copy, protect_secret,
+};
 use mdm_models::{
     AppSettings, AudioOutputFormat, ComponentInstallSource, ComponentLifecycleState, ComponentOp,
     DownloadEngineKind, DuplicatePolicy, FileCategory, ManagedEngineKind, ThemeMode,
@@ -25,6 +28,7 @@ pub enum SettingsSection {
     Appearance,
     Components,
     Advanced,
+    About,
 }
 
 impl SettingsSection {
@@ -40,7 +44,7 @@ impl SettingsSection {
     }
 
     pub fn system() -> &'static [Self] {
-        &[Self::Components, Self::Advanced]
+        &[Self::Components, Self::Advanced, Self::About]
     }
 
     pub fn label(self) -> &'static str {
@@ -53,6 +57,7 @@ impl SettingsSection {
             Self::Appearance => "Appearance",
             Self::Components => "Components",
             Self::Advanced => "Advanced",
+            Self::About => "About",
         }
     }
 
@@ -66,6 +71,7 @@ impl SettingsSection {
             Self::Appearance => "Theme mode, accent color, density, and animations",
             Self::Components => "Install, update, repair, or manage external download engines",
             Self::Advanced => "Security, timeouts, backups, diagnostics, and power-user options",
+            Self::About => "Version info, GitHub updates, support, and open-source credits",
         }
     }
 
@@ -79,8 +85,21 @@ impl SettingsSection {
             Self::Appearance => IconName::Eye,
             Self::Components => IconName::AppWindow,
             Self::Advanced => IconName::FileText,
+            Self::About => IconName::Info,
         }
     }
+}
+
+#[derive(Debug, Default)]
+pub struct AppUpdateUiState {
+    pub checking: bool,
+    pub info: Option<AppUpdateInfo>,
+    pub error: Option<String>,
+    pub downloading: bool,
+    pub download_progress: f32,
+    pub download_status: String,
+    pub downloaded_path: Option<PathBuf>,
+    pub downloaded_is_installer: bool,
 }
 
 pub struct SettingsPageState {
@@ -97,6 +116,7 @@ pub struct SettingsPageState {
     pub category_exts_inputs: Vec<String>,
     pub categories_expanded: bool,
     pub confirm_reset: bool,
+    pub app_update: AppUpdateUiState,
     pub dirty: bool,
 }
 
@@ -116,6 +136,7 @@ impl Default for SettingsPageState {
             category_exts_inputs: Vec::new(),
             categories_expanded: false,
             confirm_reset: false,
+            app_update: AppUpdateUiState::default(),
             dirty: false,
         }
     }
@@ -246,6 +267,17 @@ pub enum SettingsPageAction {
     ExportJsonConfig(PathBuf),
     ExportDiagnostics(PathBuf),
     OpenDataDir(PathBuf),
+    CheckAppUpdate,
+    DownloadAppUpdate {
+        asset: AppUpdateAsset,
+        is_installer: bool,
+    },
+    CancelAppUpdate,
+    LaunchAppUpdate {
+        path: PathBuf,
+        is_installer: bool,
+    },
+    OpenUrl(String),
 }
 
 pub fn render_settings_page(
@@ -254,6 +286,7 @@ pub fn render_settings_page(
     snap: &ManagerSnapshot,
     state: &mut SettingsPageState,
     recent_logs: &[String],
+    brand_tex: Option<&egui::TextureHandle>,
 ) -> SettingsPageAction {
     state.sync_from_snapshot(&snap.settings);
     let mut action = SettingsPageAction::None;
@@ -266,17 +299,17 @@ pub fn render_settings_page(
         .count();
 
     // Top Header Bar
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.vertical(|ui| {
             ui.label(
                 RichText::new("Settings")
-                    .size(22.0)
+                    .size(18.5)
                     .strong()
                     .color(palette.text_primary),
             );
             ui.label(
                 RichText::new("Manage how Mask Download Manager behaves, downloads, and looks")
-                    .size(12.5)
+                    .size(11.5)
                     .color(palette.text_muted),
             );
         });
@@ -318,11 +351,12 @@ pub fn render_settings_page(
         return action;
     };
 
-    // Two-column layout: grouped left navigation rail + clean scrollable content area.
+    // Two-column layout: adaptive grouped left rail + clean scrollable content area.
     let avail = ui.available_rect_before_wrap();
     let total_h = avail.height().max(260.0);
-    let rail_w = 196.0_f32;
-    let gap = 16.0_f32;
+    let compact_rail = avail.width() < 640.0;
+    let rail_w = if compact_rail { 46.0_f32 } else { 164.0_f32 };
+    let gap = 12.0_f32;
     let left_rect = egui::Rect::from_min_size(avail.min, vec2(rail_w, total_h));
     let right_min_x = (avail.min.x + rail_w + gap).min(avail.max.x);
     let right_rect = egui::Rect::from_min_max(egui::pos2(right_min_x, avail.min.y), avail.max);
@@ -337,28 +371,49 @@ pub fn render_settings_page(
     Frame::new()
         .fill(palette.bg_card)
         .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(10))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::same(if compact_rail { 5 } else { 8 }))
         .show(&mut left_ui, |ui| {
-            ui.set_width(rail_w - 20.0);
+            ui.set_width(rail_w - if compact_rail { 10.0 } else { 16.0 });
             egui::ScrollArea::vertical()
                 .id_salt("settings_rail_scroll")
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    rail_group_label(ui, palette, "PREFERENCES");
+                    if !compact_rail {
+                        rail_group_label(ui, palette, "PREFERENCES");
+                    }
                     for &sec in SettingsSection::preferences() {
-                        if rail_item(ui, palette, sec, state.section == sec, None) {
+                        if rail_item(ui, palette, sec, state.section == sec, None, compact_rail) {
                             state.section = sec;
                             state.confirm_reset = false;
                         }
                     }
 
-                    ui.add_space(10.0);
-                    rail_group_label(ui, palette, "SYSTEM");
+                    ui.add_space(8.0);
+                    if !compact_rail {
+                        rail_group_label(ui, palette, "SYSTEM");
+                    }
+                    let app_update_ready = state
+                        .app_update
+                        .info
+                        .as_ref()
+                        .is_some_and(|i| i.update_available);
                     for &sec in SettingsSection::system() {
-                        let badge = (sec == SettingsSection::Components && missing_components > 0)
-                            .then_some(missing_components);
-                        if rail_item(ui, palette, sec, state.section == sec, badge) {
+                        let badge = match sec {
+                            SettingsSection::Components if missing_components > 0 => {
+                                Some(missing_components.to_string())
+                            }
+                            SettingsSection::About if app_update_ready => Some("New".to_string()),
+                            _ => None,
+                        };
+                        if rail_item(
+                            ui,
+                            palette,
+                            sec,
+                            state.section == sec,
+                            badge.as_deref(),
+                            compact_rail,
+                        ) {
                             state.section = sec;
                             state.confirm_reset = false;
                         }
@@ -2054,6 +2109,444 @@ pub fn render_settings_page(
                         },
                     );
                 }
+
+                SettingsSection::About => {
+                    let current_ver = env!("CARGO_PKG_VERSION");
+                    let is_installed = is_likely_installed_copy();
+
+                    // Card 1: App identity + Buy Me a Coffee + GitHub links
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::Info,
+                        "Mask Download Manager",
+                        "Fast, native Windows desktop download manager built with Rust, egui, Tokio & SQLite",
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(tex) = brand_tex {
+                                    ui.add(
+                                        egui::Image::new((tex.id(), vec2(48.0, 48.0)))
+                                            .corner_radius(CornerRadius::same(10)),
+                                    );
+                                } else {
+                                    Icon::new(IconName::Download)
+                                        .size(40.0)
+                                        .color(palette.accent)
+                                        .paint(ui);
+                                }
+                                ui.add_space(8.0);
+                                ui.vertical(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("Mask Download Manager")
+                                                .size(16.0)
+                                                .strong()
+                                                .color(palette.text_primary),
+                                        );
+                                        status_badge(
+                                            ui,
+                                            &format!("v{current_ver}"),
+                                            palette.accent,
+                                        );
+                                        status_badge(
+                                            ui,
+                                            if is_installed {
+                                                "Windows x64 · Installed"
+                                            } else {
+                                                "Windows x64 · Portable"
+                                            },
+                                            palette.info,
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(
+                                            "Open-source downloads for HTTP/HTTPS/FTP, online video & audio, and BitTorrent.",
+                                        )
+                                        .size(12.0)
+                                        .color(palette.text_secondary),
+                                    );
+                                });
+                            });
+
+                            ui.add_space(12.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if support_coffee_button(ui, "Buy Me a Coffee").clicked() {
+                                    action =
+                                        SettingsPageAction::OpenUrl(BUY_ME_A_COFFEE_URL.into());
+                                }
+                                if secondary_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::ExternalLink,
+                                    "GitHub",
+                                )
+                                .clicked()
+                                {
+                                    action = SettingsPageAction::OpenUrl(REPO_URL.into());
+                                }
+                                if secondary_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::History,
+                                    "Releases",
+                                )
+                                .clicked()
+                                {
+                                    action = SettingsPageAction::OpenUrl(RELEASES_URL.into());
+                                }
+                                if secondary_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::TriangleAlert,
+                                    "Report Issue",
+                                )
+                                .clicked()
+                                {
+                                    action = SettingsPageAction::OpenUrl(ISSUES_URL.into());
+                                }
+                            });
+                        },
+                    );
+
+                    ui.add_space(10.0);
+
+                    // Card 2: Software Updates (GitHub Releases)
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::RefreshCw,
+                        "Software Updates",
+                        "Check GitHub Releases for the latest version and update directly",
+                        |ui| {
+                            let upd = &state.app_update;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Current version: v{current_ver}"))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(palette.text_primary),
+                                );
+                                if let Some(ref info) = upd.info {
+                                    if info.update_available {
+                                        status_badge(
+                                            ui,
+                                            &format!("Update available: v{}", info.latest_version),
+                                            palette.warning,
+                                        );
+                                    } else {
+                                        status_badge(ui, "Up to date", palette.success);
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            let busy = upd.checking || upd.downloading;
+                            ui.horizontal_wrapped(|ui| {
+                                if upd.checking {
+                                    Icon::new(IconName::LoaderCircle)
+                                        .size(15.0)
+                                        .color(palette.accent)
+                                        .paint_spinning(ui);
+                                    ui.label(
+                                        RichText::new("Checking GitHub Releases...")
+                                            .size(12.0)
+                                            .color(palette.accent),
+                                    );
+                                } else if ui
+                                    .add_enabled_ui(!busy, |ui| {
+                                        if upd.info.as_ref().is_some_and(|i| i.update_available) {
+                                            secondary_icon_button(
+                                                ui,
+                                                palette,
+                                                IconName::RefreshCw,
+                                                "Check Again",
+                                            )
+                                        } else {
+                                            primary_icon_button(
+                                                ui,
+                                                palette,
+                                                IconName::RefreshCw,
+                                                "Check for Updates",
+                                            )
+                                        }
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    action = SettingsPageAction::CheckAppUpdate;
+                                }
+                            });
+
+                            if let Some(ref err) = upd.error {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(err).size(11.5).color(palette.danger),
+                                );
+                            }
+
+                            if let Some(ref info) = upd.info
+                                && info.update_available
+                            {
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(8.0);
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "New version {} is ready to download",
+                                            info.tag_name
+                                        ))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(palette.text_primary),
+                                    );
+                                    if let Some(ref pub_at) = info.published_at
+                                        && let Some(date) = pub_at.get(..10)
+                                    {
+                                        ui.label(
+                                            RichText::new(format!("Released {date}"))
+                                                .size(11.5)
+                                                .color(palette.text_muted),
+                                        );
+                                    }
+                                });
+
+                                if !info.release_notes.is_empty() {
+                                    ui.add_space(6.0);
+                                    Frame::new()
+                                        .fill(palette.bg_input)
+                                        .stroke(Stroke::new(1.0, palette.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::same(10))
+                                        .show(ui, |ui| {
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("about_release_notes_scroll")
+                                                .max_height(150.0)
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&info.release_notes)
+                                                                .size(11.5)
+                                                                .color(palette.text_secondary),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                        });
+                                }
+
+                                ui.add_space(8.0);
+
+                                if upd.downloading {
+                                    ui.horizontal(|ui| {
+                                        Icon::new(IconName::LoaderCircle)
+                                            .size(14.0)
+                                            .color(palette.accent)
+                                            .paint_spinning(ui);
+                                        ui.label(
+                                            RichText::new(&upd.download_status)
+                                                .size(12.0)
+                                                .color(palette.accent),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if icon_action_button(
+                                                    ui,
+                                                    palette,
+                                                    IconName::X,
+                                                    "Cancel update download",
+                                                    palette.danger,
+                                                )
+                                                .clicked()
+                                                {
+                                                    action = SettingsPageAction::CancelAppUpdate;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    animated_progress_bar(
+                                        ui,
+                                        palette,
+                                        upd.download_progress,
+                                        true,
+                                        palette.accent,
+                                        5.0,
+                                    );
+                                } else if let Some(ref dl_path) = upd.downloaded_path {
+                                    ui.horizontal_wrapped(|ui| {
+                                        Icon::new(IconName::CircleCheck)
+                                            .size(16.0)
+                                            .color(palette.success)
+                                            .paint(ui);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Downloaded {}",
+                                                dl_path
+                                                    .file_name()
+                                                    .map(|n| n.to_string_lossy().to_string())
+                                                    .unwrap_or_default()
+                                            ))
+                                            .size(12.0)
+                                            .color(palette.success),
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let lbl = if upd.downloaded_is_installer {
+                                            "Install & Restart"
+                                        } else {
+                                            "Show in Folder"
+                                        };
+                                        let ic = if upd.downloaded_is_installer {
+                                            IconName::Download
+                                        } else {
+                                            IconName::FolderOpen
+                                        };
+                                        if primary_icon_button(ui, palette, ic, lbl).clicked() {
+                                            action = SettingsPageAction::LaunchAppUpdate {
+                                                path: dl_path.clone(),
+                                                is_installer: upd.downloaded_is_installer,
+                                            };
+                                        }
+                                        if secondary_icon_button(
+                                            ui,
+                                            palette,
+                                            IconName::ExternalLink,
+                                            "View on GitHub",
+                                        )
+                                        .clicked()
+                                        {
+                                            action = SettingsPageAction::OpenUrl(
+                                                info.release_url.clone(),
+                                            );
+                                        }
+                                    });
+                                } else {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if let Some(ref inst) = info.installer_asset {
+                                            let sz = if inst.size_bytes > 0 {
+                                                format!(" ({})", format_bytes(inst.size_bytes))
+                                            } else {
+                                                String::new()
+                                            };
+                                            let label = format!("Download Installer{sz}");
+                                            let clicked = if is_installed
+                                                || info.portable_asset.is_none()
+                                            {
+                                                primary_icon_button(
+                                                    ui,
+                                                    palette,
+                                                    IconName::Download,
+                                                    &label,
+                                                )
+                                                .clicked()
+                                            } else {
+                                                secondary_icon_button(
+                                                    ui,
+                                                    palette,
+                                                    IconName::Download,
+                                                    &label,
+                                                )
+                                                .clicked()
+                                            };
+                                            if clicked {
+                                                action = SettingsPageAction::DownloadAppUpdate {
+                                                    asset: inst.clone(),
+                                                    is_installer: true,
+                                                };
+                                            }
+                                        }
+                                        if let Some(ref port) = info.portable_asset {
+                                            let sz = if port.size_bytes > 0 {
+                                                format!(" ({})", format_bytes(port.size_bytes))
+                                            } else {
+                                                String::new()
+                                            };
+                                            let label = format!("Download Portable{sz}");
+                                            let clicked = !is_installed
+                                                && info.installer_asset.is_some();
+                                            let resp = if clicked {
+                                                primary_icon_button(
+                                                    ui,
+                                                    palette,
+                                                    IconName::Download,
+                                                    &label,
+                                                )
+                                            } else {
+                                                secondary_icon_button(
+                                                    ui,
+                                                    palette,
+                                                    IconName::Download,
+                                                    &label,
+                                                )
+                                            };
+                                            if resp.clicked() {
+                                                action = SettingsPageAction::DownloadAppUpdate {
+                                                    asset: port.clone(),
+                                                    is_installer: false,
+                                                };
+                                            }
+                                        }
+                                        if secondary_icon_button(
+                                            ui,
+                                            palette,
+                                            IconName::ExternalLink,
+                                            "View on GitHub",
+                                        )
+                                        .clicked()
+                                        {
+                                            action = SettingsPageAction::OpenUrl(
+                                                info.release_url.clone(),
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                        },
+                    );
+
+                    ui.add_space(10.0);
+
+                    // Card 3: License & Open-Source Credits
+                    settings_group_card(
+                        ui,
+                        palette,
+                        IconName::FileText,
+                        "License & Open-Source Credits",
+                        "Released under the MIT License · © 2026 Mask Download Manager Contributors",
+                        |ui| {
+                            let credits = [
+                                ("yt-dlp", "The Unlicense — Online video & audio extraction"),
+                                ("FFmpeg & FFprobe", "GPLv3 — Media muxing & conversion"),
+                                ("aria2", "GPLv2+ — BitTorrent & magnet engine"),
+                                ("Deno", "MIT — JavaScript runtime for yt-dlp"),
+                                ("egui / eframe", "MIT / Apache-2.0 — Native Rust GUI"),
+                                ("Tokio / reqwest / rusqlite", "MIT / Apache-2.0 — Async, HTTP & SQLite"),
+                            ];
+                            egui::Grid::new("about_credits_grid")
+                                .num_columns(2)
+                                .spacing([18.0, 6.0])
+                                .show(ui, |ui| {
+                                    for (name, desc) in credits {
+                                        ui.label(
+                                            RichText::new(name)
+                                                .size(12.0)
+                                                .strong()
+                                                .color(palette.text_primary),
+                                        );
+                                        ui.label(
+                                            RichText::new(desc)
+                                                .size(11.5)
+                                                .color(palette.text_secondary),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        },
+                    );
+                }
             }
             ui.add_space(16.0);
         });
@@ -2106,7 +2599,8 @@ fn rail_item(
     palette: &MdmPalette,
     sec: SettingsSection,
     selected: bool,
-    warning_count: Option<usize>,
+    badge_text: Option<&str>,
+    compact: bool,
 ) -> bool {
     let fill = if selected {
         palette.accent_soft
@@ -2118,20 +2612,60 @@ fn rail_item(
     } else {
         palette.text_secondary
     };
+    if compact {
+        let w = ui.available_width().max(28.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), egui::Sense::click());
+        let bg = if selected {
+            palette.accent_soft
+        } else if resp.hovered() {
+            palette.bg_card_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+        if selected {
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 1.0, rect.top() + 5.0),
+                egui::pos2(rect.left() + 3.5, rect.bottom() - 5.0),
+            );
+            ui.painter()
+                .rect_filled(bar, CornerRadius::same(2), palette.accent);
+        }
+        Icon::new(sec.icon())
+            .size(16.0)
+            .color(if selected {
+                palette.accent
+            } else if resp.hovered() {
+                palette.text_primary
+            } else {
+                fg
+            })
+            .paint_in(ui, rect);
+        if badge_text.is_some() {
+            let dot_center = egui::pos2(rect.right() - 6.0, rect.top() + 6.0);
+            ui.painter().circle_filled(dot_center, 3.0, palette.warning);
+        }
+        ui.add_space(2.0);
+        return resp
+            .on_hover_text(sec.label())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked();
+    }
+
     let resp = Frame::new()
         .fill(fill)
         .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 8))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                Icon::new(sec.icon()).size(16.0).color(fg).paint(ui);
+                Icon::new(sec.icon()).size(15.0).color(fg).paint(ui);
                 ui.add_space(4.0);
-                ui.label(RichText::new(sec.label()).size(13.0).color(fg));
-                if let Some(count) = warning_count {
+                ui.label(RichText::new(sec.label()).size(12.5).color(fg));
+                if let Some(txt) = badge_text {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        status_badge(ui, &count.to_string(), palette.warning);
+                        status_badge(ui, txt, palette.warning);
                     });
                 }
             });
@@ -2143,6 +2677,44 @@ fn rail_item(
     resp.clicked()
 }
 
+fn support_coffee_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let font_id = egui::FontId::proportional(12.0);
+    let pre_galley =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), font_id.clone(), Color32::PLACEHOLDER);
+    let text_size = pre_galley.size();
+    let desired_w = (text_size.x + 14.0 + 5.0 + 18.0).max(104.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(desired_w, 27.0), egui::Sense::click());
+    let fill = if resp.is_pointer_button_down_on() {
+        Color32::from_rgb(235, 198, 0)
+    } else if resp.hovered() {
+        Color32::from_rgb(255, 229, 70)
+    } else {
+        Color32::from_rgb(255, 221, 0)
+    };
+    let fg = Color32::from_rgb(30, 26, 16);
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(6),
+        fill,
+        Stroke::new(1.0, Color32::from_rgb(214, 180, 0)),
+        egui::StrokeKind::Middle,
+    );
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        vec2(13.5, 13.5),
+    );
+    Icon::new(IconName::ExternalLink)
+        .size(13.5)
+        .color(fg)
+        .paint_in(ui, icon_rect);
+    let text_pos = egui::pos2(rect.left() + 28.0, rect.center().y - text_size.y * 0.5);
+    ui.painter()
+        .text(text_pos, egui::Align2::LEFT_TOP, label, font_id, fg);
+    resp.on_hover_text("https://buymeacoffee.com/ggmask")
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn settings_group_card(
     ui: &mut Ui,
     palette: &MdmPalette,
@@ -2151,34 +2723,34 @@ fn settings_group_card(
     subtitle: &str,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    let target_w = ui.available_width().max(260.0);
+    let target_w = ui.available_width().max(240.0);
     Frame::new()
         .fill(palette.bg_card)
         .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(16))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::same(12))
         .show(ui, |ui| {
-            ui.set_width((target_w - 34.0).max(220.0));
+            ui.set_width((target_w - 26.0).max(200.0));
             ui.horizontal(|ui| {
-                Icon::new(icon).size(17.0).color(palette.accent).paint(ui);
+                Icon::new(icon).size(15.5).color(palette.accent).paint(ui);
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(title)
-                            .size(14.0)
+                            .size(13.0)
                             .strong()
                             .color(palette.text_primary),
                     );
                     ui.add(
                         egui::Label::new(
-                            RichText::new(subtitle).size(11.5).color(palette.text_muted),
+                            RichText::new(subtitle).size(11.0).color(palette.text_muted),
                         )
                         .wrap(),
                     );
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.separator();
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             add_contents(ui);
         });
 }

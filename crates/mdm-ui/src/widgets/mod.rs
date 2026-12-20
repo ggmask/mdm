@@ -58,7 +58,7 @@ pub fn network_speed_graph(
                     .paint(ui);
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         let latest_t = samples.last().map(|s| s.timestamp_secs).unwrap_or(0.0);
         let min_t = (latest_t - window_secs as f64).max(0.0);
@@ -75,7 +75,7 @@ pub fn network_speed_graph(
             .collect();
 
         Plot::new("mdm_network_speed_plot")
-            .height(145.0)
+            .height(118.0)
             .show_axes([true, true])
             .allow_zoom(false)
             .allow_drag(false)

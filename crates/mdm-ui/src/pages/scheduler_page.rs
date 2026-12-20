@@ -52,13 +52,13 @@ pub fn render_scheduler_page(
 
     ui.label(
         RichText::new("Scheduler")
-            .size(22.0)
+            .size(18.5)
             .strong()
             .color(palette.text_primary),
     );
     ui.label(
         RichText::new("Automate queue start/pause windows and timed task launches (local time)")
-            .size(12.5)
+            .size(11.5)
             .color(palette.text_muted),
     );
     ui.add_space(10.0);

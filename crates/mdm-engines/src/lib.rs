@@ -1,3 +1,4 @@
+pub mod app_update;
 pub mod aria2;
 pub mod bencode;
 pub mod components;

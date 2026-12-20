@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::components::{
-    UiCommand, format_speed, icon_label_button, mini_speedometer, primary_icon_button,
-    secondary_icon_button,
+    UiCommand, format_speed, icon_action_button, icon_label_button, mini_speedometer,
+    primary_icon_button, secondary_icon_button,
 };
 use crate::icons::{Icon, IconName};
 use crate::pages::dashboard_page::{DashboardAction, render_dashboard_page};
@@ -54,6 +54,15 @@ enum AsyncResult {
     },
     SettingsSaved,
     DatabaseRestored,
+    AppUpdateChecked(Result<mdm_core::AppUpdateInfo, String>),
+    AppUpdateProgress {
+        progress: f32,
+        status: String,
+    },
+    AppUpdateDownloaded {
+        result: Result<std::path::PathBuf, String>,
+        is_installer: bool,
+    },
 }
 
 struct TrayBundle {
@@ -105,6 +114,7 @@ pub struct MdmApp {
     last_palette_key: Option<(ThemeMode, AccentColor, bool, bool)>,
     cached_palette: Option<MdmPalette>,
     speed_sampler: SpeedMeterSampler,
+    app_update_cancel: Option<mdm_core::AppUpdateCancelHandle>,
 }
 
 /// Averages incoming speed samples and commits a displayed reading once per second
@@ -244,6 +254,7 @@ impl MdmApp {
             last_palette_key: None,
             cached_palette: None,
             speed_sampler: SpeedMeterSampler::new(Instant::now()),
+            app_update_cancel: None,
         }
     }
 
@@ -431,6 +442,82 @@ impl MdmApp {
                         "Backup loaded and active state refreshed.",
                         false,
                     );
+                }
+                AsyncResult::AppUpdateChecked(res) => {
+                    self.settings_state.app_update.checking = false;
+                    match res {
+                        Ok(info) => {
+                            let is_new = info.update_available;
+                            let ver = info.latest_version.clone();
+                            self.settings_state.app_update.error = None;
+                            self.settings_state.app_update.info = Some(info);
+                            self.push_toast(
+                                now_time,
+                                if is_new {
+                                    "Update Available"
+                                } else {
+                                    "Up to Date"
+                                },
+                                if is_new {
+                                    format!("Mask Download Manager v{ver} is available on GitHub.")
+                                } else {
+                                    format!(
+                                        "You are running the latest version (v{}).",
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                },
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            self.settings_state.app_update.error = Some(err.clone());
+                            self.push_toast(now_time, "Update Check Failed", err, true);
+                        }
+                    }
+                }
+                AsyncResult::AppUpdateProgress { progress, status } => {
+                    self.settings_state.app_update.download_progress = progress;
+                    self.settings_state.app_update.download_status = status;
+                }
+                AsyncResult::AppUpdateDownloaded {
+                    result,
+                    is_installer,
+                } => {
+                    self.settings_state.app_update.downloading = false;
+                    self.app_update_cancel = None;
+                    match result {
+                        Ok(path) => {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            self.settings_state.app_update.error = None;
+                            self.settings_state.app_update.downloaded_path = Some(path);
+                            self.settings_state.app_update.downloaded_is_installer = is_installer;
+                            self.push_toast(
+                                now_time,
+                                "Update Downloaded",
+                                format!("{name} is ready."),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            let is_cancelled = err.contains("cancelled by user");
+                            if !is_cancelled {
+                                self.settings_state.app_update.error = Some(err.clone());
+                            }
+                            self.push_toast(
+                                now_time,
+                                if is_cancelled {
+                                    "Update Cancelled"
+                                } else {
+                                    "Update Download Failed"
+                                },
+                                err,
+                                !is_cancelled,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1160,58 +1247,104 @@ impl eframe::App for MdmApp {
         let palette = self.cached_palette.expect("cached palette initialized");
 
         let mut commands = Vec::new();
+        let window_w = ctx.content_rect().width();
+        let icon_only_sidebar = window_w < 960.0;
+        let sidebar_w = if icon_only_sidebar { 52.0 } else { 182.0 };
 
-        // Sidebar Navigation
+        // Adaptive Minimal Sidebar Navigation (collapses to icon rail on narrow windows)
         egui::Panel::left("mdm_sidebar")
             .resizable(false)
-            .exact_size(208.0)
+            .exact_size(sidebar_w)
             .frame(
                 Frame::new()
                     .fill(palette.bg_sidebar)
                     .stroke(Stroke::new(1.0, palette.border))
-                    .inner_margin(Margin::symmetric(12, 16)),
+                    .inner_margin(Margin::symmetric(
+                        if icon_only_sidebar { 6 } else { 10 },
+                        12,
+                    )),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(ref tex) = self.brand_texture {
-                        ui.add(
-                            egui::Image::new((tex.id(), vec2(32.0, 32.0)))
-                                .corner_radius(CornerRadius::same(8)),
-                        );
-                    } else {
-                        let (badge_r, _) =
-                            ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(badge_r, CornerRadius::same(8), palette.accent);
-                        Icon::new(IconName::Download)
-                            .size(18.0)
-                            .color(palette.accent_fg)
-                            .paint_in(ui, badge_r);
-                    }
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("MDM")
-                                .size(15.5)
-                                .strong()
-                                .color(palette.text_primary),
-                        );
-                        ui.label(
-                            RichText::new("Download Manager")
-                                .size(10.5)
-                                .color(palette.text_muted),
-                        );
+                if icon_only_sidebar {
+                    ui.vertical_centered(|ui| {
+                        if let Some(ref tex) = self.brand_texture {
+                            ui.add(
+                                egui::Image::new((tex.id(), vec2(28.0, 28.0)))
+                                    .corner_radius(CornerRadius::same(7)),
+                            );
+                        } else {
+                            let (badge_r, _) =
+                                ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::hover());
+                            ui.painter().rect_filled(
+                                badge_r,
+                                CornerRadius::same(7),
+                                palette.accent,
+                            );
+                            Icon::new(IconName::Download)
+                                .size(16.0)
+                                .color(palette.accent_fg)
+                                .paint_in(ui, badge_r);
+                        }
+                        ui.add_space(10.0);
+                        if icon_action_button(
+                            ui,
+                            &palette,
+                            IconName::Plus,
+                            "New Download (Ctrl+N)",
+                            palette.accent,
+                        )
+                        .clicked()
+                        {
+                            commands.push(UiCommand::OpenAddHttpModal(None));
+                        }
                     });
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        if let Some(ref tex) = self.brand_texture {
+                            ui.add(
+                                egui::Image::new((tex.id(), vec2(26.0, 26.0)))
+                                    .corner_radius(CornerRadius::same(6)),
+                            );
+                        } else {
+                            let (badge_r, _) =
+                                ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::hover());
+                            ui.painter().rect_filled(
+                                badge_r,
+                                CornerRadius::same(6),
+                                palette.accent,
+                            );
+                            Icon::new(IconName::Download)
+                                .size(15.0)
+                                .color(palette.accent_fg)
+                                .paint_in(ui, badge_r);
+                        }
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("MDM")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(palette.text_primary),
+                            );
+                            ui.label(
+                                RichText::new("Download Manager")
+                                    .size(9.5)
+                                    .color(palette.text_muted),
+                            );
+                        });
+                    });
 
-                ui.add_space(14.0);
-                ui.scope(|ui| {
-                    ui.set_width(ui.available_width());
-                    if primary_icon_button(ui, &palette, IconName::Plus, "New Download").clicked() {
-                        commands.push(UiCommand::OpenAddHttpModal(None));
-                    }
-                });
-                ui.add_space(14.0);
+                    ui.add_space(10.0);
+                    ui.scope(|ui| {
+                        ui.set_width(ui.available_width());
+                        if primary_icon_button(ui, &palette, IconName::Plus, "New Download")
+                            .clicked()
+                        {
+                            commands.push(UiCommand::OpenAddHttpModal(None));
+                        }
+                    });
+                }
+                ui.add_space(10.0);
 
                 let nav_count = |page: NavPage| -> Option<(usize, Color32)> {
                     match page {
@@ -1268,38 +1401,92 @@ impl eframe::App for MdmApp {
                         palette.text_secondary
                     };
 
-                    let resp = Frame::new()
-                        .fill(fill)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                Icon::new(page.icon()).size(20.0).color(text_col).paint(ui);
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(page.label()).size(13.0).color(text_col),
-                                );
-                                if let Some((cnt, badge_col)) = nav_count(page) {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(cnt.to_string())
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(badge_col),
-                                            );
-                                        },
+                    let resp = if icon_only_sidebar {
+                        let w = ui.available_width().max(32.0);
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(w, 32.0), egui::Sense::click());
+                        let bg = if selected {
+                            palette.accent_soft
+                        } else if resp.hovered() {
+                            palette.bg_card_hover
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+                        if selected {
+                            let bar = egui::Rect::from_min_max(
+                                egui::pos2(rect.left() + 1.0, rect.top() + 6.0),
+                                egui::pos2(rect.left() + 3.5, rect.bottom() - 6.0),
+                            );
+                            ui.painter()
+                                .rect_filled(bar, CornerRadius::same(2), palette.accent);
+                        }
+                        Icon::new(page.icon())
+                            .size(17.0)
+                            .color(if selected {
+                                palette.accent
+                            } else if resp.hovered() {
+                                palette.text_primary
+                            } else {
+                                text_col
+                            })
+                            .paint_in(ui, rect);
+                        let count_opt = nav_count(page);
+                        if let Some((_, badge_col)) = count_opt {
+                            let dot_center = egui::pos2(rect.right() - 7.0, rect.top() + 7.0);
+                            ui.painter().circle_filled(dot_center, 3.0, badge_col);
+                        }
+                        let tip = match count_opt {
+                            Some((cnt, _)) => format!("{} ({cnt})", page.label()),
+                            None => page.label().to_string(),
+                        };
+                        resp.on_hover_text(tip)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    } else {
+                        let inner = Frame::new()
+                            .fill(fill)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    Icon::new(page.icon()).size(16.0).color(text_col).paint(ui);
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(page.label())
+                                            .size(12.5)
+                                            .color(text_col),
                                     );
-                                }
+                                    if let Some((cnt, badge_col)) = nav_count(page) {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(cnt.to_string())
+                                                        .size(10.5)
+                                                        .strong()
+                                                        .color(badge_col),
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
                             });
-                        })
-                        .response
-                        .interact(egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-
+                        if selected {
+                            let r = inner.response.rect;
+                            let bar = egui::Rect::from_min_max(
+                                egui::pos2(r.left() + 1.0, r.top() + 5.0),
+                                egui::pos2(r.left() + 3.5, r.bottom() - 5.0),
+                            );
+                            ui.painter()
+                                .rect_filled(bar, CornerRadius::same(2), palette.accent);
+                        }
+                        inner
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    };
                     if resp.clicked() {
                         self.active_page = page;
                     }
@@ -1319,12 +1506,12 @@ impl eframe::App for MdmApp {
 
         // Minimal Bottom Status Bar with Speedometer & Auto-Exit
         egui::Panel::bottom("mdm_status_bar")
-            .exact_size(34.0)
+            .exact_size(28.0)
             .frame(
                 Frame::new()
                     .fill(palette.bg_sidebar)
                     .stroke(Stroke::new(1.0, palette.border))
-                    .inner_margin(Margin::symmetric(14, 5)),
+                    .inner_margin(Margin::symmetric(10, 3)),
             )
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1426,7 +1613,7 @@ impl eframe::App for MdmApp {
                             );
                             let w = 13.5 + 6.0 + galley.size().x + 16.0;
                             let (pill_rect, _) =
-                                ui.allocate_exact_size(vec2(w, 24.0), egui::Sense::hover());
+                                ui.allocate_exact_size(vec2(w, 20.0), egui::Sense::hover());
                             ui.painter().rect_filled(
                                 pill_rect,
                                 CornerRadius::same(6),
@@ -1462,7 +1649,7 @@ impl eframe::App for MdmApp {
                                 Some(IconName::Power),
                                 lbl,
                                 armed,
-                                24.0,
+                                20.0,
                             )
                             .on_hover_text(
                                 "Auto Exit After Finish: automatically close MDM completely when all downloads complete",
@@ -1505,9 +1692,9 @@ impl eframe::App for MdmApp {
             };
             let mut close_req = false;
             egui::Panel::right("mdm_details_panel")
-                .default_size(340.0)
-                .min_size(280.0)
-                .max_size(400.0)
+                .default_size(300.0)
+                .min_size(240.0)
+                .max_size(380.0)
                 .resizable(true)
                 .show(ui, |ui| {
                     task_details_panel(
@@ -1532,7 +1719,7 @@ impl eframe::App for MdmApp {
             .frame(
                 Frame::new()
                     .fill(palette.bg_app)
-                    .inner_margin(Margin::symmetric(24, 20)),
+                    .inner_margin(Margin::symmetric(16, 14)),
             )
             .show(ui, |ui| match self.active_page {
                 NavPage::Dashboard => {
@@ -1721,6 +1908,7 @@ impl eframe::App for MdmApp {
                         &self.snapshot,
                         &mut self.settings_state,
                         &logs,
+                        self.brand_texture.as_ref(),
                     ) {
                         SettingsPageAction::None => {}
                         SettingsPageAction::Save(new_settings) => {
@@ -1924,6 +2112,102 @@ impl eframe::App for MdmApp {
                         SettingsPageAction::OpenDataDir(dir) => {
                             #[cfg(windows)]
                             let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                        }
+                        SettingsPageAction::CheckAppUpdate => {
+                            if !self.settings_state.app_update.checking {
+                                self.settings_state.app_update.checking = true;
+                                self.settings_state.app_update.error = None;
+                                self.settings_state.app_update.downloaded_path = None;
+                                let tx = self.async_tx.clone();
+                                self.rt.spawn(async move {
+                                    let res =
+                                        mdm_core::check_for_app_update(env!("CARGO_PKG_VERSION"))
+                                            .await
+                                            .map_err(|e| format!("{e:#}"));
+                                    let _ = tx.send(AsyncResult::AppUpdateChecked(res));
+                                });
+                            }
+                        }
+                        SettingsPageAction::DownloadAppUpdate {
+                            asset,
+                            is_installer,
+                        } => {
+                            if !self.settings_state.app_update.downloading {
+                                let cancel = mdm_core::AppUpdateCancelHandle::new();
+                                self.app_update_cancel = Some(cancel.clone());
+                                self.settings_state.app_update.downloading = true;
+                                self.settings_state.app_update.download_progress = 0.0;
+                                self.settings_state.app_update.download_status =
+                                    format!("Starting {}...", asset.name);
+                                self.settings_state.app_update.error = None;
+                                self.settings_state.app_update.downloaded_path = None;
+                                let tx = self.async_tx.clone();
+                                let dest_dir = std::env::temp_dir().join("mdm-updates");
+                                let name = asset.name.clone();
+                                self.rt.spawn(async move {
+                                    let tx_prog = tx.clone();
+                                    let res = mdm_core::download_app_update_asset(
+                                        &asset,
+                                        &dest_dir,
+                                        cancel,
+                                        move |frac, dl, tot| {
+                                            let dl_mb = dl as f64 / (1024.0 * 1024.0);
+                                            let status = if tot > 0 {
+                                                let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                                                format!(
+                                                    "Downloading {name} ({dl_mb:.1} / {tot_mb:.1} MB · {:.0}%)",
+                                                    frac * 100.0
+                                                )
+                                            } else {
+                                                format!("Downloading {name} ({dl_mb:.1} MB)")
+                                            };
+                                            let _ = tx_prog.send(AsyncResult::AppUpdateProgress {
+                                                progress: frac,
+                                                status,
+                                            });
+                                        },
+                                    )
+                                    .await
+                                    .map_err(|e| format!("{e:#}"));
+                                    let _ = tx.send(AsyncResult::AppUpdateDownloaded {
+                                        result: res,
+                                        is_installer,
+                                    });
+                                });
+                            }
+                        }
+                        SettingsPageAction::CancelAppUpdate => {
+                            if let Some(ref handle) = self.app_update_cancel {
+                                handle.cancel();
+                            }
+                        }
+                        SettingsPageAction::LaunchAppUpdate { path, is_installer } => {
+                            if is_installer {
+                                match mdm_core::launch_update_installer(&path) {
+                                    Ok(()) => {
+                                        self.force_exit = true;
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                    Err(e) => {
+                                        let t = ctx.input(|i| i.time);
+                                        self.push_toast(t, "Launch Failed", e.to_string(), true);
+                                    }
+                                }
+                            } else if let Err(e) = mdm_core::reveal_file_in_explorer(&path) {
+                                let t = ctx.input(|i| i.time);
+                                self.push_toast(
+                                    t,
+                                    "Could Not Open Folder",
+                                    e.to_string(),
+                                    true,
+                                );
+                            }
+                        }
+                        SettingsPageAction::OpenUrl(url) => {
+                            if let Err(e) = mdm_core::open_external_url(&url) {
+                                let t = ctx.input(|i| i.time);
+                                self.push_toast(t, "Could Not Open Link", e.to_string(), true);
+                            }
                         }
                     }
                 }

@@ -45,7 +45,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn build_component_client(
+pub(crate) fn build_component_client(
     allow_local_test_http: bool,
     total_timeout: Option<Duration>,
     read_timeout_secs: u64,

@@ -5,7 +5,7 @@
 1. **Rust Toolchain**: Stable `rustup` toolchain (`1.88+`, Edition `2024`) targeting `x86_64-pc-windows-msvc`.
 2. **MSVC Build Tools & Windows SDK**: Visual Studio Build Tools with the C++ desktop workload (`link.exe`, UCRT, Windows 10/11 SDK headers and `.lib` files).
 3. **Static CRT**: Configured in [`.cargo/config.toml`](../.cargo/config.toml) (`+crt-static`) so release binaries run cleanly without separate VC++ redistributables.
-4. **Inno Setup 6** *(optional)*: `ISCC.exe` at `C:\Program Files (x86)\Inno Setup 6\ISCC.exe` to generate the Windows installer.
+4. **Inno Setup 6** *(optional)*: `ISCC.exe` (auto-detected on `PATH`, `Program Files (x86)`, `Program Files`, or `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`) to generate the Windows installer.
 
 ---
 
@@ -58,10 +58,10 @@ cargo test -p mdm-ui
 ## Building the Release Binary & Installer
 
 ```powershell
-# Run tests + build target\release\mdm.exe & mdm-portable-v1.0.1.exe
+# Run tests + build target\release\mdm.exe & mdm-portable-v1.1.0.exe
 .\scripts\build.ps1 -Release
 
-# Run tests + build release + compile Windows installer (target\installer\mdm-installer-v1.0.1.exe)
+# Run tests + build release + compile Windows installer (target\installer\mdm-installer-v1.1.0.exe)
 .\scripts\build.ps1 -Release -Installer
 ```
 
@@ -74,6 +74,7 @@ The Inno Setup script ([`installer/mdm.iss`](../installer/mdm.iss)) packages:
 
 ## UI & Icon Notes
 
+- App icon (`assets/icons/icon.ico`, generated from `assets/icons/icon.svg`) and Windows `VERSIONINFO` are embedded into `mdm.exe` via [`app/mdm.rc`](../app/mdm.rc) and [`app/build.rs`](../app/build.rs) using Windows SDK `rc.exe`.
 - Vector icons live under [`assets/icons/lucide/`](../assets/icons/lucide/) and are embedded and validated at test time (`icons::tests::all_lucide_svgs_parse_and_rasterize_cleanly`).
 - Theme tokens and 5 accent palettes are defined in [`crates/mdm-ui/src/theme.rs`](../crates/mdm-ui/src/theme.rs) and cached per frame signature in [`crates/mdm-ui/src/app.rs`](../crates/mdm-ui/src/app.rs).
 - All asynchronous actions in the UI dispatch through `DownloadManager` and update state via `ManagerSnapshot` / `EventBus` so frame rendering never blocks.

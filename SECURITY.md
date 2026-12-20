@@ -8,10 +8,10 @@ Security updates are applied to the latest release line (`1.x`) on the `main` br
 
 Mask Download Manager includes defense-in-depth protections for untrusted URLs, archives, and credentials:
 
-- **SSRF & DNS-Rebinding Prevention**: HTTP requests and redirect hops validate hostnames/schemes (`SafeDnsResolver`) and reject non-public/loopback/link-local/cloud-metadata IP addresses by default. Cross-origin redirects strip `Authorization` and `Cookie` headers.
-- **Encrypted Credential Storage**: Stored passwords, cookies, proxy passwords, and authorization headers are encrypted at rest via Windows DPAPI (`dpapi:v1:`) and redacted from diagnostic logs, backups, and support bundles.
-- **Archive & Binary Verification**: Managed runtime downloads (`yt-dlp`, `FFmpeg & FFprobe`, `aria2`, `Deno`) are fetched from strict upstream allowlists with SHA-256 verification, ZIP-slip traversal checks, entry-count caps (`10,000`), and PE header validation.
-- **Subprocess Isolation**: `aria2c` binds strictly to `127.0.0.1` with a per-session random `--rpc-secret`; `yt-dlp` extra flags and `--cookies-from-browser` inputs are sanitized against allowlists.
+- **SSRF & DNS-Rebinding Prevention**: HTTP requests and redirect hops validate hostnames/schemes (`SafeDnsResolver`, including RFC 6052 NAT64 `64:ff9b::/96` unwrapping and IPv4-first sorting) and reject non-public/loopback/link-local/cloud-metadata IP addresses by default. Cross-origin redirects strip `Authorization` and `Cookie` headers.
+- **Encrypted Credential Storage**: Stored passwords, cookies, proxy passwords, and authorization headers are encrypted at rest via Windows DPAPI (`dpapi:v2:` with application entropy and one-time legacy `dpapi:v1:` read fallback) and redacted from diagnostic logs, backups, and support bundles.
+- **Archive, Component & App Update Verification**: Managed runtime downloads (`yt-dlp`, `FFmpeg & FFprobe`, `aria2`, `Deno`) and built-in MDM app updates (`ggmask/mdm`) are fetched strictly over HTTPS from allowlisted GitHub hosts (`max_tls_version(TLS 1.2)` for NAT64 middlebox compatibility) with SHA-256 verification, ZIP-slip/ZIP64 rejection, entry-count caps (`10,000`), and PE x64 header validation.
+- **Subprocess Isolation**: `aria2c` binds strictly to `127.0.0.1` with a per-session random `--rpc-secret` passed via stdin (`--conf-path=-`); `yt-dlp` extra flags and `--cookies-from-browser` inputs are sanitized against allowlists.
 
 ## Reporting a Vulnerability
 

@@ -97,18 +97,18 @@ pub fn render_engine_downloads_page(
         .filter(|t| tab.matches(t.status, &t.metadata))
         .collect();
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(title)
-                        .size(22.0)
+                        .size(18.5)
                         .strong()
                         .color(palette.text_primary),
                 );
                 status_badge(ui, &format!("{}", filtered.len()), palette.accent);
             });
-            ui.label(RichText::new(subtitle).size(12.5).color(palette.text_muted));
+            ui.label(RichText::new(subtitle).size(11.5).color(palette.text_muted));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if primary_icon_button(ui, palette, cta_icon, cta_label).clicked() {

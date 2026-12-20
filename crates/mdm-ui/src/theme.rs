@@ -55,15 +55,15 @@ impl MdmPalette {
         if dark {
             Self {
                 dark: true,
-                bg_app: Color32::from_rgb(14, 17, 22),
-                bg_sidebar: Color32::from_rgb(18, 22, 28),
-                bg_card: Color32::from_rgb(24, 29, 37),
-                bg_card_hover: Color32::from_rgb(30, 37, 47),
-                bg_input: Color32::from_rgb(16, 20, 26),
-                border: Color32::from_rgb(39, 46, 58),
-                text_primary: Color32::from_rgb(236, 240, 247),
-                text_secondary: Color32::from_rgb(176, 186, 201),
-                text_muted: Color32::from_rgb(118, 129, 146),
+                bg_app: Color32::from_rgb(11, 13, 16),
+                bg_sidebar: Color32::from_rgb(15, 17, 21),
+                bg_card: Color32::from_rgb(20, 23, 28),
+                bg_card_hover: Color32::from_rgb(26, 30, 37),
+                bg_input: Color32::from_rgb(14, 16, 20),
+                border: Color32::from_rgb(34, 39, 48),
+                text_primary: Color32::from_rgb(237, 240, 245),
+                text_secondary: Color32::from_rgb(166, 175, 189),
+                text_muted: Color32::from_rgb(112, 121, 136),
                 accent,
                 accent_soft,
                 accent_fg,
@@ -75,15 +75,15 @@ impl MdmPalette {
         } else {
             Self {
                 dark: false,
-                bg_app: Color32::from_rgb(246, 247, 250),
+                bg_app: Color32::from_rgb(248, 249, 251),
                 bg_sidebar: Color32::from_rgb(255, 255, 255),
                 bg_card: Color32::from_rgb(255, 255, 255),
-                bg_card_hover: Color32::from_rgb(241, 244, 249),
-                bg_input: Color32::from_rgb(249, 250, 252),
-                border: Color32::from_rgb(226, 231, 239),
-                text_primary: Color32::from_rgb(17, 24, 39),
-                text_secondary: Color32::from_rgb(75, 85, 99),
-                text_muted: Color32::from_rgb(120, 130, 145),
+                bg_card_hover: Color32::from_rgb(243, 245, 248),
+                bg_input: Color32::from_rgb(246, 248, 250),
+                border: Color32::from_rgb(226, 230, 236),
+                text_primary: Color32::from_rgb(15, 23, 42),
+                text_secondary: Color32::from_rgb(71, 85, 105),
+                text_muted: Color32::from_rgb(118, 128, 142),
                 accent,
                 accent_soft,
                 accent_fg,
@@ -108,44 +108,61 @@ impl MdmPalette {
         visuals.faint_bg_color = self.bg_card;
         visuals.selection.bg_fill = self.accent_soft;
         visuals.selection.stroke = Stroke::new(1.2, self.accent);
-        visuals.window_corner_radius = CornerRadius::same(12);
-        visuals.menu_corner_radius = CornerRadius::same(9);
+        visuals.window_corner_radius = CornerRadius::same(10);
+        visuals.menu_corner_radius = CornerRadius::same(7);
         visuals.window_stroke = Stroke::new(1.0, self.border);
 
         visuals.widgets.noninteractive.bg_fill = self.bg_card;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text_primary);
-        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
 
         visuals.widgets.inactive.bg_fill = self.bg_input;
         visuals.widgets.inactive.weak_bg_fill = self.bg_card;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text_primary);
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
 
         visuals.widgets.hovered.bg_fill = self.bg_card_hover;
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.accent);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.2, self.text_primary);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.1, self.text_primary);
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
 
         visuals.widgets.active.bg_fill = self.accent_soft;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.4, self.accent);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.4, self.text_primary);
-        visuals.widgets.active.corner_radius = CornerRadius::same(8);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.2, self.accent);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.2, self.text_primary);
+        visuals.widgets.active.corner_radius = CornerRadius::same(6);
 
         let mut style = Style {
             visuals,
             ..Default::default()
         };
         style.interaction.selectable_labels = false;
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, egui::FontId::proportional(18.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(12.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(12.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(10.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(11.0));
+        style.spacing.interact_size = egui::vec2(36.0, 24.0);
+        style.spacing.scroll.bar_width = 7.0;
         if compact {
+            style.spacing.item_spacing = egui::vec2(5.0, 4.0);
+            style.spacing.button_padding = egui::vec2(8.0, 4.0);
+            style.spacing.window_margin = Margin::same(10);
+        } else {
             style.spacing.item_spacing = egui::vec2(6.0, 5.0);
             style.spacing.button_padding = egui::vec2(10.0, 5.0);
             style.spacing.window_margin = Margin::same(12);
-        } else {
-            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-            style.spacing.button_padding = egui::vec2(13.0, 7.0);
-            style.spacing.window_margin = Margin::same(16);
         }
         let theme = if self.dark {
             egui::Theme::Dark

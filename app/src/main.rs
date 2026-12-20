@@ -154,8 +154,8 @@ fn main() -> anyhow::Result<()> {
     let app_icon = build_window_icon();
     let viewport = egui::ViewportBuilder::default()
         .with_title("Mask Download Manager (MDM)")
-        .with_inner_size([1240.0, 800.0])
-        .with_min_inner_size([920.0, 620.0])
+        .with_inner_size([1120.0, 720.0])
+        .with_min_inner_size([740.0, 520.0])
         .with_icon(app_icon);
 
     let native_options = eframe::NativeOptions {

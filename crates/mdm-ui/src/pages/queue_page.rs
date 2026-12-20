@@ -28,16 +28,16 @@ pub fn render_queue_page(
 
     ui.label(
         RichText::new("Queue Management")
-            .size(22.0)
+            .size(18.5)
             .strong()
             .color(palette.text_primary),
     );
     ui.label(
         RichText::new("Centralized concurrency limits, queue ordering, and priority control")
-            .size(12.5)
+            .size(11.5)
             .color(palette.text_muted),
     );
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
     section_card(ui, palette, |ui| {
         let mut cfg = snap.queue_config.clone();
@@ -71,7 +71,7 @@ pub fn render_queue_page(
     });
 
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for kind in [QueueKind::General, QueueKind::Video, QueueKind::Torrent] {
             ui.selectable_value(selected_kind, kind, kind.label());
         }

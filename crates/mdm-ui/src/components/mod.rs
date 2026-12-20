@@ -120,8 +120,8 @@ pub fn section_card<R>(
     Frame::new()
         .fill(palette.bg_card)
         .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(16))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, add_contents)
         .inner
 }
@@ -137,27 +137,26 @@ pub fn stat_card(
     Frame::new()
         .fill(palette.bg_card)
         .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(16, 14))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width().max(155.0));
+            ui.set_min_width(ui.available_width().max(115.0));
             ui.horizontal(|ui| {
-                let (dot_rect, _) = ui.allocate_exact_size(vec2(7.0, 7.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 3.5, accent);
-                ui.label(RichText::new(label).size(12.0).color(palette.text_muted));
+                let (dot_rect, _) = ui.allocate_exact_size(vec2(6.0, 6.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 3.0, accent);
+                ui.label(RichText::new(label).size(11.0).color(palette.text_muted));
             });
-            ui.add_space(6.0);
+            ui.add_space(3.0);
             ui.label(
                 RichText::new(value)
-                    .size(22.0)
+                    .size(18.5)
                     .strong()
                     .color(palette.text_primary),
             );
             if let Some(sub_text) = sub {
-                ui.add_space(2.0);
                 ui.label(
                     RichText::new(sub_text)
-                        .size(11.5)
+                        .size(10.5)
                         .color(palette.text_secondary),
                 );
             }
@@ -182,14 +181,14 @@ pub fn state_color(state: DownloadState, palette: &MdmPalette) -> Color32 {
 }
 
 pub fn status_badge(ui: &mut Ui, text: &str, color: Color32) {
-    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26);
+    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 24);
     Frame::new()
         .fill(bg)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(99))
-        .inner_margin(Margin::symmetric(8, 2))
+        .inner_margin(Margin::symmetric(6, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(color));
+            ui.label(RichText::new(text).size(10.5).strong().color(color));
         });
 }
 
@@ -375,7 +374,7 @@ pub fn icon_action_button(
     } else {
         egui::Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), sense);
     let pressed = enabled && resp.is_pointer_button_down_on();
     let hovered = enabled && resp.hovered();
 
@@ -389,7 +388,7 @@ pub fn icon_action_button(
     let border = if pressed || hovered {
         Stroke::new(
             1.0,
-            Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 95),
+            Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 90),
         )
     } else {
         Stroke::NONE
@@ -409,12 +408,12 @@ pub fn icon_action_button(
 
     ui.painter().rect(
         rect,
-        CornerRadius::same(7),
+        CornerRadius::same(5),
         bg,
         border,
         egui::StrokeKind::Middle,
     );
-    Icon::new(icon).size(18.0).color(fg).paint_in(ui, rect);
+    Icon::new(icon).size(15.0).color(fg).paint_in(ui, rect);
     let resp = if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -432,14 +431,14 @@ pub fn icon_label_button(
     height: f32,
 ) -> egui::Response {
     let enabled = ui.is_enabled();
-    let font_id = egui::FontId::proportional(12.5);
-    let icon_w = if icon.is_some() { 15.0 + 6.0 } else { 0.0 };
+    let font_id = egui::FontId::proportional(12.0);
+    let icon_w = if icon.is_some() { 14.0 + 5.0 } else { 0.0 };
     // Estimate width via a single layout pass with the final fg color resolved after interaction.
     let pre_galley =
         ui.painter()
             .layout_no_wrap(label.to_string(), font_id.clone(), Color32::PLACEHOLDER);
     let text_size = pre_galley.size();
-    let desired_w = (text_size.x + icon_w + 24.0).max(if primary { 88.0 } else { 64.0 });
+    let desired_w = (text_size.x + icon_w + 18.0).max(if primary { 76.0 } else { 54.0 });
     let sense = if enabled {
         egui::Sense::click()
     } else {
@@ -492,7 +491,7 @@ pub fn icon_label_button(
 
     ui.painter().rect(
         rect,
-        CornerRadius::same(8),
+        CornerRadius::same(6),
         fill,
         stroke,
         egui::StrokeKind::Middle,
@@ -502,10 +501,10 @@ pub fn icon_label_button(
     let start_x = rect.center().x - total_content_w * 0.5;
     if let Some(ic) = icon {
         let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(start_x + 7.5, rect.center().y),
-            vec2(15.0, 15.0),
+            egui::pos2(start_x + 7.0, rect.center().y),
+            vec2(14.0, 14.0),
         );
-        Icon::new(ic).size(15.0).color(fg).paint_in(ui, icon_rect);
+        Icon::new(ic).size(14.0).color(fg).paint_in(ui, icon_rect);
     }
     let text_pos = egui::pos2(start_x + icon_w, rect.center().y - text_size.y * 0.5);
     ui.painter()
@@ -520,7 +519,7 @@ pub fn icon_label_button(
 pub fn primary_button(ui: &mut Ui, palette: &MdmPalette, label: &str) -> egui::Response {
     let clean = label.strip_prefix("+ ").unwrap_or(label);
     let icon = label.starts_with("+ ").then_some(IconName::Plus);
-    icon_label_button(ui, palette, icon, clean, true, 32.0)
+    icon_label_button(ui, palette, icon, clean, true, 27.0)
 }
 
 pub fn primary_icon_button(
@@ -529,11 +528,11 @@ pub fn primary_icon_button(
     icon: IconName,
     label: &str,
 ) -> egui::Response {
-    icon_label_button(ui, palette, Some(icon), label, true, 32.0)
+    icon_label_button(ui, palette, Some(icon), label, true, 27.0)
 }
 
 pub fn secondary_button(ui: &mut Ui, palette: &MdmPalette, label: &str) -> egui::Response {
-    icon_label_button(ui, palette, None, label, false, 32.0)
+    icon_label_button(ui, palette, None, label, false, 27.0)
 }
 
 pub fn secondary_icon_button(
@@ -542,7 +541,7 @@ pub fn secondary_icon_button(
     icon: IconName,
     label: &str,
 ) -> egui::Response {
-    icon_label_button(ui, palette, Some(icon), label, false, 32.0)
+    icon_label_button(ui, palette, Some(icon), label, false, 27.0)
 }
 
 pub fn danger_icon_button(
@@ -552,19 +551,19 @@ pub fn danger_icon_button(
     label: &str,
 ) -> egui::Response {
     let enabled = ui.is_enabled();
-    let font_id = egui::FontId::proportional(12.5);
-    let icon_w = 15.0 + 6.0;
+    let font_id = egui::FontId::proportional(12.0);
+    let icon_w = 14.0 + 5.0;
     let pre_galley =
         ui.painter()
             .layout_no_wrap(label.to_string(), font_id.clone(), Color32::PLACEHOLDER);
     let text_size = pre_galley.size();
-    let desired_w = (text_size.x + icon_w + 24.0).max(64.0);
+    let desired_w = (text_size.x + icon_w + 18.0).max(54.0);
     let sense = if enabled {
         egui::Sense::click()
     } else {
         egui::Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(desired_w, 32.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(vec2(desired_w, 27.0), sense);
     let pressed = enabled && resp.is_pointer_button_down_on();
     let hovered = enabled && resp.hovered();
 
@@ -595,7 +594,7 @@ pub fn danger_icon_button(
 
     ui.painter().rect(
         rect,
-        CornerRadius::same(8),
+        CornerRadius::same(6),
         fill,
         Stroke::new(1.0, border),
         egui::StrokeKind::Middle,
@@ -604,8 +603,8 @@ pub fn danger_icon_button(
     let total_content_w = icon_w + text_size.x;
     let start_x = rect.center().x - total_content_w * 0.5;
     let icon_rect =
-        egui::Rect::from_center_size(egui::pos2(start_x + 7.5, rect.center().y), vec2(15.0, 15.0));
-    Icon::new(icon).size(15.0).color(fg).paint_in(ui, icon_rect);
+        egui::Rect::from_center_size(egui::pos2(start_x + 7.0, rect.center().y), vec2(14.0, 14.0));
+    Icon::new(icon).size(14.0).color(fg).paint_in(ui, icon_rect);
     let text_pos = egui::pos2(start_x + icon_w, rect.center().y - text_size.y * 0.5);
     ui.painter()
         .text(text_pos, egui::Align2::LEFT_TOP, label, font_id, fg);
@@ -645,11 +644,11 @@ pub fn pill_filter_button(
     } else {
         Stroke::new(1.0, palette.border)
     };
-    let btn = egui::Button::new(RichText::new(label).size(12.0).color(text_color))
+    let btn = egui::Button::new(RichText::new(label).size(11.5).color(text_color))
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(99))
-        .min_size(vec2(0.0, 26.0));
+        .min_size(vec2(0.0, 22.0));
     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -713,47 +712,47 @@ pub fn task_row_card(
         } else {
             palette.bg_card
         })
-        .stroke(Stroke::new(if selected { 1.3 } else { 1.0 }, border_color))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, if compact { 9 } else { 12 }))
+        .stroke(Stroke::new(if selected { 1.2 } else { 1.0 }, border_color))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(10, if compact { 6 } else { 8 }))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 // Clean rounded Lucide category/engine icon tile
                 let engine_icon = category_icon(task.category, task.engine);
-                let tile_size = if compact { 30.0 } else { 36.0 };
+                let tile_size = if compact { 26.0 } else { 30.0 };
                 let (tile_rect, _) =
                     ui.allocate_exact_size(vec2(tile_size, tile_size), egui::Sense::hover());
                 ui.painter().rect_filled(
                     tile_rect,
-                    CornerRadius::same(9),
+                    CornerRadius::same(7),
                     Color32::from_rgba_unmultiplied(
                         status_tint.r(),
                         status_tint.g(),
                         status_tint.b(),
-                        24,
+                        22,
                     ),
                 );
-                let glyph_size = if compact { 16.0 } else { 19.0 };
+                let glyph_size = if compact { 14.0 } else { 16.0 };
                 Icon::new(engine_icon)
                     .size(glyph_size)
                     .color(status_tint)
                     .paint_in(ui, tile_rect);
 
-                ui.add_space(6.0);
+                ui.add_space(4.0);
 
                 // Action buttons laid out first from right_to_left or measured cleanly inside horizontal
                 ui.vertical(|ui| {
-                    let text_area_width = (ui.available_width() - 156.0).max(160.0);
+                    let text_area_width = (ui.available_width() - 138.0).max(110.0);
                     ui.horizontal(|ui| {
                         ui.allocate_ui_with_layout(
-                            vec2(text_area_width, 22.0),
+                            vec2(text_area_width, 20.0),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&task.name)
                                             .strong()
-                                            .size(if compact { 13.0 } else { 13.5 })
+                                            .size(if compact { 12.0 } else { 12.5 })
                                             .color(palette.text_primary),
                                     )
                                     .truncate(),
