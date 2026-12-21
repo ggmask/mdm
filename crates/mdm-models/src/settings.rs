@@ -290,7 +290,7 @@ impl AppSettings {
             },
             appearance: AppearanceSettings {
                 theme: ThemeMode::Dark,
-                accent: AccentColor::Emerald,
+                accent: AccentColor::Cyan,
                 compact_mode: false,
                 animations_enabled: true,
                 ui_updates_per_sec: 8,

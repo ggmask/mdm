@@ -86,7 +86,9 @@ pub struct MdmApp {
     event_rx: tokio::sync::broadcast::Receiver<AppEvent>,
 
     active_page: NavPage,
-    brand_texture: Option<egui::TextureHandle>,
+    brand_texture_light: Option<egui::TextureHandle>,
+    brand_texture_dark: Option<egui::TextureHandle>,
+    last_icon_dark: Option<bool>,
     list_filter: ListFilterState,
     direct_tab: EngineTab,
     video_tab: EngineTab,
@@ -205,12 +207,26 @@ impl MdmApp {
         let (async_tx, async_rx) = mpsc::unbounded_channel();
         let event_rx = manager.events().subscribe();
 
-        let tray = create_system_tray().ok();
-        let brand_texture = Some(cc.egui_ctx.load_texture(
-            "mdm_brand_logo",
-            crate::branding::brand_color_image(64),
+        let os_dark = cc
+            .egui_ctx
+            .system_theme()
+            .map(|t| t == egui::Theme::Dark)
+            .unwrap_or(true);
+        let initial_dark =
+            MdmPalette::from_settings(&initial_snapshot.settings.appearance, os_dark).dark;
+
+        let tray = create_system_tray(initial_dark).ok();
+        let brand_texture_light = Some(cc.egui_ctx.load_texture(
+            "mdm_brand_logo_light",
+            crate::branding::brand_color_image_for_theme(64, false),
             egui::TextureOptions::LINEAR,
         ));
+        let brand_texture_dark = Some(cc.egui_ctx.load_texture(
+            "mdm_brand_logo_dark",
+            crate::branding::brand_color_image_for_theme(64, true),
+            egui::TextureOptions::LINEAR,
+        ));
+        send_window_icon(&cc.egui_ctx, initial_dark);
 
         if start_minimized {
             cc.egui_ctx
@@ -228,7 +244,9 @@ impl MdmApp {
             async_rx,
             event_rx,
             active_page: NavPage::AllDownloads,
-            brand_texture,
+            brand_texture_light,
+            brand_texture_dark,
+            last_icon_dark: Some(initial_dark),
             list_filter: ListFilterState::default(),
             direct_tab: EngineTab::All,
             video_tab: EngineTab::All,
@@ -1245,6 +1263,20 @@ impl eframe::App for MdmApp {
             self.last_palette_key = Some(palette_key);
         }
         let palette = self.cached_palette.expect("cached palette initialized");
+        if self.last_icon_dark != Some(palette.dark) {
+            send_window_icon(&ctx, palette.dark);
+            if let Some(ref tray) = self.tray
+                && let Ok(icon) = build_tray_icon(palette.dark)
+            {
+                let _ = tray._tray.set_icon(Some(icon));
+            }
+            self.last_icon_dark = Some(palette.dark);
+        }
+        let brand_tex = if palette.dark {
+            self.brand_texture_dark.clone()
+        } else {
+            self.brand_texture_light.clone()
+        };
 
         let mut commands = Vec::new();
         let window_w = ctx.content_rect().width();
@@ -1267,7 +1299,7 @@ impl eframe::App for MdmApp {
             .show(ui, |ui| {
                 if icon_only_sidebar {
                     ui.vertical_centered(|ui| {
-                        if let Some(ref tex) = self.brand_texture {
+                        if let Some(ref tex) = brand_tex {
                             ui.add(
                                 egui::Image::new((tex.id(), vec2(28.0, 28.0)))
                                     .corner_radius(CornerRadius::same(7)),
@@ -1300,7 +1332,7 @@ impl eframe::App for MdmApp {
                     });
                 } else {
                     ui.horizontal(|ui| {
-                        if let Some(ref tex) = self.brand_texture {
+                        if let Some(ref tex) = brand_tex {
                             ui.add(
                                 egui::Image::new((tex.id(), vec2(26.0, 26.0)))
                                     .corner_radius(CornerRadius::same(6)),
@@ -1745,7 +1777,7 @@ impl eframe::App for MdmApp {
                         palette: &palette,
                         snap: &self.snapshot,
                         selected_task: self.selected_task_id.as_deref(),
-                        brand_tex: self.brand_texture.as_ref(),
+                        brand_tex: brand_tex.as_ref(),
                     };
                     render_downloads_list(
                         ui,
@@ -1760,7 +1792,7 @@ impl eframe::App for MdmApp {
                         palette: &palette,
                         snap: &self.snapshot,
                         selected_task: self.selected_task_id.as_deref(),
-                        brand_tex: self.brand_texture.as_ref(),
+                        brand_tex: brand_tex.as_ref(),
                     };
                     render_downloads_list(
                         ui,
@@ -1775,7 +1807,7 @@ impl eframe::App for MdmApp {
                         palette: &palette,
                         snap: &self.snapshot,
                         selected_task: self.selected_task_id.as_deref(),
-                        brand_tex: self.brand_texture.as_ref(),
+                        brand_tex: brand_tex.as_ref(),
                     };
                     render_downloads_list(
                         ui,
@@ -1790,7 +1822,7 @@ impl eframe::App for MdmApp {
                         palette: &palette,
                         snap: &self.snapshot,
                         selected_task: self.selected_task_id.as_deref(),
-                        brand_tex: self.brand_texture.as_ref(),
+                        brand_tex: brand_tex.as_ref(),
                     };
                     render_engine_downloads_page(
                         ui,
@@ -1805,7 +1837,7 @@ impl eframe::App for MdmApp {
                         palette: &palette,
                         snap: &self.snapshot,
                         selected_task: self.selected_task_id.as_deref(),
-                        brand_tex: self.brand_texture.as_ref(),
+                        brand_tex: brand_tex.as_ref(),
                     };
                     render_engine_downloads_page(
                         ui,
@@ -1820,7 +1852,7 @@ impl eframe::App for MdmApp {
                         palette: &palette,
                         snap: &self.snapshot,
                         selected_task: self.selected_task_id.as_deref(),
-                        brand_tex: self.brand_texture.as_ref(),
+                        brand_tex: brand_tex.as_ref(),
                     };
                     render_engine_downloads_page(
                         ui,
@@ -1908,7 +1940,7 @@ impl eframe::App for MdmApp {
                         &self.snapshot,
                         &mut self.settings_state,
                         &logs,
-                        self.brand_texture.as_ref(),
+                        brand_tex.as_ref(),
                     ) {
                         SettingsPageAction::None => {}
                         SettingsPageAction::Save(new_settings) => {
@@ -2483,7 +2515,7 @@ impl eframe::App for MdmApp {
     }
 }
 
-fn create_system_tray() -> anyhow::Result<TrayBundle> {
+fn create_system_tray(dark: bool) -> anyhow::Result<TrayBundle> {
     let menu = Menu::new();
     let open_item = MenuItem::new("Open Mask Download Manager", true, None);
     let pause_item = MenuItem::new("Pause All", true, None);
@@ -2505,7 +2537,7 @@ fn create_system_tray() -> anyhow::Result<TrayBundle> {
         &exit_item,
     ])?;
 
-    let icon = build_tray_icon()?;
+    let icon = build_tray_icon(dark)?;
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Mask Download Manager (MDM)")
@@ -2522,10 +2554,20 @@ fn create_system_tray() -> anyhow::Result<TrayBundle> {
     })
 }
 
-fn build_tray_icon() -> anyhow::Result<tray_icon::Icon> {
+fn build_tray_icon(dark: bool) -> anyhow::Result<tray_icon::Icon> {
     let size = 32_u32;
-    let rgba = crate::branding::render_brand_icon_rgba(size);
+    let rgba = crate::branding::render_brand_icon_rgba_for_theme(size, dark);
     Ok(tray_icon::Icon::from_rgba(rgba, size, size)?)
+}
+
+fn send_window_icon(ctx: &egui::Context, dark: bool) {
+    let size = 64_u32;
+    let icon = egui::IconData {
+        rgba: crate::branding::render_brand_icon_rgba_for_theme(size, dark),
+        width: size,
+        height: size,
+    };
+    ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
 }
 
 #[cfg(test)]

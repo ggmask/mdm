@@ -176,9 +176,9 @@ impl MdmPalette {
 
 pub fn accent_options() -> &'static [AccentColor] {
     &[
-        AccentColor::Emerald,
         AccentColor::Cyan,
         AccentColor::Indigo,
+        AccentColor::Emerald,
         AccentColor::Amber,
         AccentColor::Rose,
     ]

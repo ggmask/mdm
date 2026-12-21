@@ -151,7 +151,10 @@ fn main() -> anyhow::Result<()> {
     ))?;
     let rt_handle = rt.handle().clone();
 
-    let app_icon = build_window_icon();
+    let initial_snap = rt.block_on(manager.snapshot());
+    let initial_dark =
+        mdm_ui::theme::MdmPalette::from_settings(&initial_snap.settings.appearance, true).dark;
+    let app_icon = build_window_icon(initial_dark);
     let viewport = egui::ViewportBuilder::default()
         .with_title("Mask Download Manager (MDM)")
         .with_inner_size([1120.0, 720.0])
@@ -185,10 +188,10 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_window_icon() -> egui::IconData {
+fn build_window_icon(dark: bool) -> egui::IconData {
     let size = 64_u32;
     egui::IconData {
-        rgba: mdm_ui::branding::render_brand_icon_rgba(size),
+        rgba: mdm_ui::branding::render_brand_icon_rgba_for_theme(size, dark),
         width: size,
         height: size,
     }
