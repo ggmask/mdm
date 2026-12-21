@@ -142,8 +142,14 @@ pub fn parse_sha256_manifest(sums_text: &str, target_filename: &str) -> Option<S
     None
 }
 
-/// Verifies a Windows executable begins with the `MZ` DOS header and valid `PE\0\0` NT signature.
+/// Verifies a Windows x64 executable begins with the `MZ` DOS header and valid `PE\0\0` NT signature.
 pub fn verify_pe_header(path: &Path) -> Result<()> {
+    verify_pe_header_windows(path, false)
+}
+
+/// Verifies a Windows PE executable header. When `allow_x86` is `true`, accepts both
+/// x86 (`0x014c`, used by Inno Setup installer stubs) and x64 (`0x8664`).
+pub fn verify_pe_header_windows(path: &Path, allow_x86: bool) -> Result<()> {
     let mut f = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
     let mut dos = [0_u8; 64];
     f.read_exact(&mut dos).with_context(|| {
@@ -177,9 +183,11 @@ pub fn verify_pe_header(path: &Path) -> Result<()> {
         );
     }
     let machine = u16::from_le_bytes([pe_hdr[4], pe_hdr[5]]);
-    if machine != 0x8664 {
+    let valid_machine = machine == 0x8664 || (allow_x86 && machine == 0x014c);
+    if !valid_machine {
+        let expected = if allow_x86 { "x86/x64" } else { "x64" };
         anyhow::bail!(
-            "{} is not a Windows x64 executable (machine {machine:#06x})",
+            "{} is not a Windows {expected} executable (machine {machine:#06x})",
             path.display()
         );
     }

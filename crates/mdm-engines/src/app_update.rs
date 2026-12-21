@@ -9,7 +9,9 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::components::storage::build_component_client;
-use crate::components::verify::{normalize_sha256, validate_component_url, verify_pe_header};
+use crate::components::verify::{
+    normalize_sha256, validate_component_url, verify_pe_header_windows,
+};
 
 pub const REPO_SLUG: &str = "ggmask/mdm";
 pub const REPO_URL: &str = "https://github.com/ggmask/mdm";
@@ -271,10 +273,15 @@ pub async fn download_app_update_asset(
         }
     }
 
+    let allow_x86_stub = {
+        let lower = safe_name.to_ascii_lowercase();
+        lower.contains("installer") || lower.contains("setup")
+    };
     let check_path = part_path.clone();
-    if let Err(err) = tokio::task::spawn_blocking(move || verify_pe_header(&check_path))
-        .await
-        .context("PE verification task panicked")?
+    if let Err(err) =
+        tokio::task::spawn_blocking(move || verify_pe_header_windows(&check_path, allow_x86_stub))
+            .await
+            .context("PE verification task panicked")?
     {
         let _ = tokio::fs::remove_file(&part_path).await;
         return Err(err);
@@ -338,5 +345,37 @@ mod tests {
         let port = info.portable_asset.expect("portable asset");
         assert_eq!(port.name, "mdm-portable-v1.2.0.exe");
         assert!(port.sha256.is_none());
+    }
+
+    #[test]
+    fn pe_header_verification_allows_x86_only_for_installers() {
+        let dir = std::env::temp_dir().join(format!("mdm-pe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_pe = |machine: u16| {
+            let mut bytes = vec![0_u8; 128];
+            bytes[0..2].copy_from_slice(b"MZ");
+            bytes[60..64].copy_from_slice(&64_u32.to_le_bytes());
+            bytes[64..68].copy_from_slice(b"PE\0\0");
+            bytes[68..70].copy_from_slice(&machine.to_le_bytes());
+            bytes
+        };
+
+        let x86_path = dir.join("mdm-installer-v1.2.0.exe");
+        std::fs::write(&x86_path, make_pe(0x014c)).unwrap();
+        assert!(verify_pe_header_windows(&x86_path, false).is_err());
+        assert!(verify_pe_header_windows(&x86_path, true).is_ok());
+
+        let x64_path = dir.join("mdm-portable-v1.2.0.exe");
+        std::fs::write(&x64_path, make_pe(0x8664)).unwrap();
+        assert!(verify_pe_header_windows(&x64_path, false).is_ok());
+        assert!(verify_pe_header_windows(&x64_path, true).is_ok());
+
+        let arm_path = dir.join("bad.exe");
+        std::fs::write(&arm_path, make_pe(0xaa64)).unwrap();
+        assert!(verify_pe_header_windows(&arm_path, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
