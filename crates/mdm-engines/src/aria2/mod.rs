@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -78,7 +78,7 @@ enum TorrentCancelMode {
 pub struct Aria2Engine {
     config: Arc<RwLock<Aria2Config>>,
     daemon: Arc<Mutex<DaemonState>>,
-    http: Client,
+    http: OnceLock<Client>,
     active: Arc<Mutex<HashMap<DownloadId, Arc<Mutex<ActiveTorrent>>>>>,
 }
 
@@ -90,11 +90,6 @@ impl Aria2Engine {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        let http = Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| Client::new());
 
         Self {
             config: Arc::new(RwLock::new(config)),
@@ -103,9 +98,19 @@ impl Aria2Engine {
                 port,
                 rpc_secret,
             })),
-            http,
+            http: OnceLock::new(),
             active: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn http_client(&self) -> &Client {
+        self.http.get_or_init(|| {
+            Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| Client::new())
+        })
     }
 
     pub async fn update_config(&self, config: Aria2Config) {
@@ -152,8 +157,10 @@ impl Aria2Engine {
 
         let mut cmd = crate::process::silent_command(&bin);
 
-        // Security: bind strictly to localhost and supply RPC/proxy secrets over stdin
-        // (`--conf-path=-`) so no secrets appear in the process command line.
+        // Security: bind strictly to localhost and supply RPC/proxy secrets via a
+        // short-lived temp config file (deleted right after startup) because aria2c
+        // does not support `--conf-path=-` on Windows; secrets never appear on argv.
+        let sanitize_val = |s: &str| s.replace(['\r', '\n'], "");
         let mut conf = format!(
             "enable-rpc=true\n\
 rpc-listen-all=false\n\
@@ -180,42 +187,75 @@ quiet=true\n",
         if let Some(ref proxy) = cfg.proxy_url
             && !proxy.trim().is_empty()
         {
-            conf.push_str(&format!("all-proxy={}\n", proxy.trim()));
+            conf.push_str(&format!("all-proxy={}\n", sanitize_val(proxy.trim())));
             if let Some(ref user) = cfg.proxy_username
                 && !user.is_empty()
             {
-                conf.push_str(&format!("all-proxy-user={user}\n"));
+                conf.push_str(&format!("all-proxy-user={}\n", sanitize_val(user)));
             }
             if let Some(ref pass) = cfg.proxy_password
                 && !pass.is_empty()
             {
-                conf.push_str(&format!("all-proxy-passwd={pass}\n"));
+                conf.push_str(&format!("all-proxy-passwd={}\n", sanitize_val(pass)));
             }
         }
 
-        cmd.arg("--conf-path=-")
-            .stdin(Stdio::piped())
+        let conf_path =
+            std::env::temp_dir().join(format!("mdm-aria2-{}-{port}.conf", std::process::id()));
+        struct TempConfGuard(PathBuf);
+        impl Drop for TempConfGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _conf_guard = TempConfGuard(conf_path.clone());
+        std::fs::write(&conf_path, conf.as_bytes()).map_err(|e| {
+            StructuredError::engine_unavailable(
+                "aria2c",
+                format!("Failed to write aria2c config file: {e}"),
+            )
+        })?;
+
+        cmd.arg("--conf-path")
+            .arg(&conf_path)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let child = cmd.spawn().map_err(|e| {
             StructuredError::engine_unavailable(
                 "aria2c",
                 format!("Failed to start aria2c RPC daemon: {e}"),
             )
         })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use tokio::io::AsyncWriteExt;
-            let _ = stdin.write_all(conf.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
         daemon.child = Some(child);
         drop(daemon);
 
-        // Wait up to 6s for RPC endpoint readiness (accounts for Windows Defender cold scans).
+        // Wait up to 6s for RPC endpoint readiness (accounts for Windows Defender cold scans),
+        // failing immediately if aria2c exits prematurely.
         for _ in 0..60 {
             if self.rpc_call("aria2.getVersion", vec![]).await.is_ok() {
                 return Ok(());
+            }
+            let exited_status = {
+                let mut daemon = self.daemon.lock().await;
+                if let Some(ref mut child) = daemon.child {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            daemon.child = None;
+                            Some(status)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(status) = exited_status {
+                return Err(StructuredError::engine_unavailable(
+                    "aria2c",
+                    format!("aria2c exited unexpectedly during startup ({status})."),
+                ));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -453,7 +493,7 @@ quiet=true\n",
 
         let endpoint = format!("http://127.0.0.1:{port}/jsonrpc");
         let resp = self
-            .http
+            .http_client()
             .post(endpoint)
             .json(&body)
             .send()
@@ -582,7 +622,7 @@ quiet=true\n",
             }
         }
 
-        let engine_http = self.http.clone();
+        let engine_http = self.http_client().clone();
         let daemon = self.daemon.clone();
         let active_map = self.active.clone();
         let task_id = task.id.clone();

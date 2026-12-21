@@ -30,7 +30,7 @@ A fast, lightweight, native Windows desktop download manager written in Rust usi
 ## Features
 
 ### Direct HTTP / HTTPS / FTP Engine
-- **Segmented Multi-Connection Transfers**: Splits eligible `Accept-Ranges: bytes` files (`>= 512 KiB`) across 1–32 concurrent connections with Windows `FSCTL_SET_SPARSE` allocation and 512 KiB buffered positional I/O.
+- **Segmented Multi-Connection Transfers**: Splits eligible `Accept-Ranges: bytes` files (`>= 512 KiB`) across 1–32 concurrent connections with Windows `FSCTL_SET_SPARSE` allocation, cached HTTP client reuse, and 128 KiB reusable positional I/O buffers.
 - **Automatic Fallback & Strict Resume**: Falls back cleanly to single-stream downloads when servers ignore `Range` requests; enforces strong `ETag` / `Last-Modified` validation on resume and detects premature EOF cleanly without infinite retries.
 - **Integrity & Post-Processing**: Optional SHA-256 checksum verification (`Verifying` stage + on-demand verification in Inspector), `.mdm-partial` atomic rename, category routing rules, filename templates (`{filename}`, `{ext}`, etc.), duplicate handling (`AutoRename`, `Ask`, `Skip`, `Overwrite`), and optional automatic `.zip` extraction.
 - **Refresh Expired Links**: Update expired URLs, referers, cookies, or authorization headers in-place without losing existing segment progress.
@@ -41,7 +41,7 @@ A fast, lightweight, native Windows desktop download manager written in Rust usi
 - **YouTube JS Challenge & Resilience Support**: Integrated managed `Deno` JS runtime support for `yt-dlp` and FFmpeg reconnect flags for segmented streams.
 
 ### BitTorrent & Magnet Client
-- **Managed `aria2c` JSON-RPC Daemon**: Binds strictly to `127.0.0.1` with a random per-session `--rpc-secret`, DHT, PEX, peer/seed/ratio tracking, and seeding-ratio stop controls.
+- **Managed `aria2c` JSON-RPC Daemon**: Binds strictly to `127.0.0.1` using a short-lived temp config file (deleted right after startup, never exposing `--rpc-secret` or proxy credentials on argv), with DHT, PEX, peer/seed/ratio tracking, and seeding-ratio stop controls.
 - **Pre-Download Bencode Inspection**: Parses `.torrent` files directly in Rust for instant file previews, selective file toggling (including live `aria2.changeOption` updates), and executable-content warnings.
 
 ### Queue, Scheduler & Desktop Experience
@@ -49,8 +49,8 @@ A fast, lightweight, native Windows desktop download manager written in Rust usi
 - **Complete Cancel Controls**: Individual Cancel buttons on rows, context menus, and the Inspector panel, plus **Cancel All Active** (dashboard, All Downloads, system tray), per-engine Cancel All, per-queue Cancel Active, and Cancel buttons for in-flight component/app-update downloads.
 - **Built-in GitHub Self-Updater**: Check for new versions directly from **Settings → About**, view release notes, and download & launch verified installer or portable updates.
 - **Recurring & One-Shot Scheduler**: Automate start/pause queues or bandwidth-limited windows on local schedules.
-- **Opt-In Clipboard Monitor**: Classifies direct HTTP/video/magnet URLs with domain ignore lists and prompt/auto-add rules.
-- **Native System Integration**: Single-instance Windows guard, embedded app icon & version metadata, system tray (`--minimized` startup support), coalesced toast notifications, DPAPI credential protection, live light/dark/system themes with 5 accent palettes, database backup/restore, and redacted diagnostics export.
+- **Opt-In Clipboard Monitor**: Classifies direct HTTP/video/magnet URLs with normalized duplicate suppression (ignores already-downloading/completed URLs and magnet `btih` hashes), parks with zero wakeups while disabled, and auto-clears the Add New Download modal on open/submit/cancel.
+- **Native System Integration**: Lightweight `glow` OpenGL renderer (~109 MB idle RAM, ~16.7 MB binary), single-instance Windows guard, static embedded `.ico` & `VERSIONINFO`, dynamic Light/Dark theme-aware window/tray/UI icons, default Cyan accent with 5 accent palettes, system tray (`--minimized` startup support), coalesced toast notifications, DPAPI credential protection, database backup/restore, and redacted diagnostics export.
 
 ### Security & Hardening
 - **SSRF & DNS-Rebinding Guard**: `SafeDnsResolver` validates resolved IPs (including RFC 6052 NAT64 `64:ff9b::/96` unwrapping with IPv4-first ordering) to block loopback, private, link-local, and cloud-metadata endpoints (`metadata.google.internal`, `metadata.goog`, `instance-data`), and strips `Authorization`/`Cookie` headers across cross-origin redirects.
@@ -162,10 +162,10 @@ cargo test -p mdm-database --test database_tests
 # Run tests via the helper script
 .\scripts\build.ps1
 
-# Run tests + build release binary (target\release\mdm.exe & mdm-portable-v1.1.0.exe)
+# Run tests + build release binary (target\release\mdm.exe & mdm-portable-v1.2.0.exe)
 .\scripts\build.ps1 -Release
 
-# Run tests + release build + compile Inno Setup installer (target\installer\mdm-installer-v1.1.0.exe)
+# Run tests + release build + compile Inno Setup installer (target\installer\mdm-installer-v1.2.0.exe)
 .\scripts\build.ps1 -Release -Installer
 
 # Manually compile the Inno Setup installer after a release build

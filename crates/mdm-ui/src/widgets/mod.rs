@@ -545,6 +545,42 @@ impl AddHttpDialogState {
         }
     }
 
+    /// Clears all per-download input and preview fields while preserving user defaults
+    /// (save directories, default connections, auto-start, and video preferences).
+    pub fn clear_inputs(&mut self) {
+        self.url.clear();
+        self.batch_urls.clear();
+        self.filename.clear();
+        self.checksum_sha256.clear();
+        self.referer.clear();
+        self.user_agent.clear();
+        self.cookies.clear();
+        self.auth_username.clear();
+        self.auth_password.clear();
+        self.custom_headers_raw.clear();
+        self.proxy_url.clear();
+        self.auto_extract_archive = false;
+        self.last_analyzed_url.clear();
+        self.pending_analyze_url.clear();
+        self.url_last_edited_at = None;
+        self.analyze_request_id = self.analyze_request_id.wrapping_add(1);
+        self.analyze_playlist = false;
+        self.analyzing = false;
+        self.analysis = None;
+        self.analysis_error = None;
+        self.custom_format_id.clear();
+        self.audio_only = false;
+        self.playlist_range_text.clear();
+        self.torrent_is_file = false;
+        self.last_inspected_torrent.clear();
+        self.loading_torrent_preview = false;
+        self.torrent_preview = None;
+        self.torrent_error = None;
+        self.torrent_max_dl_kbps.clear();
+        self.torrent_max_ul_kbps.clear();
+        self.torrent_seed_ratio.clear();
+    }
+
     /// Syncs video modal defaults from persisted application `VideoSettings`.
     pub fn apply_video_settings(&mut self, v: &VideoSettings) {
         self.quality = v.default_quality;
@@ -796,6 +832,7 @@ pub fn show_add_http_modal(
                     )
                     .clicked()
                     {
+                        state.clear_inputs();
                         state.open = false;
                     }
                 });
@@ -1585,6 +1622,7 @@ pub fn show_add_http_modal(
                                     connections: state.connections,
                                     auto_start: state.auto_start,
                                 };
+                                state.clear_inputs();
                                 state.open = false;
                             }
                         } else if !trimmed_url.is_empty() {
@@ -1599,10 +1637,12 @@ pub fn show_add_http_modal(
                                     action = AddHttpModalAction::SubmitSingle(state.to_request());
                                 }
                             }
+                            state.clear_inputs();
                             state.open = false;
                         }
                     }
                     if secondary_button(ui, palette, "Cancel").clicked() {
+                        state.clear_inputs();
                         state.open = false;
                     }
                 });

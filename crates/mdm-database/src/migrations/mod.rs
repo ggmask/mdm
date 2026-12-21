@@ -12,7 +12,7 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 5000;
-        PRAGMA cache_size = -16000;
+        PRAGMA cache_size = -2000;
         PRAGMA temp_store = MEMORY;
         ",
     )

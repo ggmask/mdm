@@ -352,7 +352,7 @@ fn cached_svg_texture(
     );
 
     let mut cache = cache_lock.lock().expect("icon cache lock");
-    if cache.len() > 512 {
+    if cache.len() > 128 {
         cache.clear();
     }
     cache.insert(key, tex.clone());

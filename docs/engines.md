@@ -15,7 +15,7 @@ Located in [`crates/mdm-engines/src/http/mod.rs`](../crates/mdm-engines/src/http
 - **Segmented Multi-Connection Downloads**:
   - Files with `Accept-Ranges: bytes` and size `>= 512 KiB` are split into 1–32 non-overlapping `DownloadSegment` byte ranges.
   - Verifies `HTTP 206 Partial Content` and `Content-Range` consistency per segment; falls back cleanly to single-connection streaming if a server ignores `Range`.
-  - Pre-allocates `.mdm-partial` files with Windows `FSCTL_SET_SPARSE` before `set_len`, opens without `.truncate(true)`, and batches writes via a 512 KiB buffer (`WRITE_BUFFER_BYTES`) before `seek_write`.
+  - Pre-allocates `.mdm-partial` files with Windows `FSCTL_SET_SPARSE` before `set_len`, opens without `.truncate(true)`, reuses cached `reqwest::Client` instances, and batches writes via a 128 KiB reusable buffer (`WRITE_BUFFER_BYTES`) across `seek_write` calls.
   - Guards against premature EOF infinite loops in both segmented and single-stream workers using bounded retry tracking.
 - **Resume Validation & Completion**:
   - `validators_match` verifies `total_size` and strong `ETag` / `Last-Modified` validators on resume (weak `W/` ETags or missing validators restart from byte 0 to prevent file corruption).
@@ -49,9 +49,9 @@ Located in [`crates/mdm-engines/src/aria2/mod.rs`](../crates/mdm-engines/src/ari
 - **Pure-Rust Bencode Pre-Inspection**: Parses `.torrent` files directly in `bencode.rs` (with `MAX_BENCODE_DEPTH = 64` recursion limit and overflow-checked indexing) to show file lists, total size, trackers, and executable-file warnings before adding a task.
 - **HTTP `.torrent` Preview Protection**: Fetching remote `.torrent` files uses `SafeDnsResolver` + `send_with_safe_redirects`.
 - **Isolated Localhost JSON-RPC Daemon**:
-  - Spawns `aria2c.exe` bound strictly to `127.0.0.1` (`--rpc-listen-all=false`) authenticated with a per-session random `--rpc-secret` passed via stdin (`--conf-path=-`) so secrets never appear on the command line.
-  - Passes `--bt-load-saved-metadata=true`, `--bt-remove-unselected-file=true`, `--rpc-save-upload-metadata=true`, and optional global proxy flags (`--all-proxy*`).
-  - Kills unresponsive daemon children if RPC readiness times out.
+  - Spawns `aria2c.exe` bound strictly to `127.0.0.1` (`rpc-listen-all=false`) authenticated with a per-session random `rpc-secret` written to a short-lived temp config file (`--conf-path <temp>`, deleted automatically right after startup via `TempConfGuard` because `aria2c` does not support `--conf-path=-` on Windows) so secrets never appear on the command line.
+  - Passes `bt-load-saved-metadata=true`, `bt-remove-unselected-file=true`, `rpc-save-upload-metadata=true`, and optional global proxy flags (`all-proxy*`), with newline sanitization on proxy values.
+  - Detects premature daemon exit via `child.try_wait()` and kills unresponsive daemon children if RPC readiness times out.
 - **Interactive Control**:
   - Handles magnet metadata-to-swarm `followedBy` GID transitions.
   - Supports runtime selective file updates (`aria2.changeOption`), peer/seed/ratio telemetry, automatic seed ratio limits, and `stop_seeding` (`TorrentCancelMode::FinishSeeding` → `Completed`).

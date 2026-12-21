@@ -10,7 +10,7 @@ use mdm_engines::security::{redact_sensitive_text, redact_url_for_logs};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
-const RING_CAPACITY: usize = 500;
+const RING_CAPACITY: usize = 200;
 const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024; // 5 MiB rotation threshold
 const DIAGNOSTICS_TAIL_BYTES: u64 = 256 * 1024; // 256 KiB tail read cap
 
@@ -72,10 +72,20 @@ impl LogBuffer {
             if let Some(ref mut w) = fs_guard.writer
                 && w.write_all(redacted.as_bytes()).is_ok()
             {
-                let _ = w.flush();
+                if redacted.contains(" ERROR ") || redacted.contains(" WARN ") {
+                    let _ = w.flush();
+                }
                 fs_guard.bytes_written =
                     fs_guard.bytes_written.saturating_add(redacted.len() as u64);
             }
+        }
+    }
+
+    pub fn flush(&self) {
+        if let Ok(mut fs_guard) = self.file_state.lock()
+            && let Some(ref mut w) = fs_guard.writer
+        {
+            let _ = w.flush();
         }
     }
 
@@ -205,6 +215,7 @@ pub fn export_redacted_diagnostics(
         engine_summary
     ));
 
+    log_buffer.flush();
     if let Some(tail) = read_file_tail(log_buffer.log_file_path(), DIAGNOSTICS_TAIL_BYTES) {
         let lines: Vec<&str> = tail.lines().rev().take(1000).collect();
         for line in lines.into_iter().rev() {

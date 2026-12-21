@@ -8,7 +8,7 @@ MDM persists all tasks, segments, schedules, settings, and download history insi
 
 Inside `DownloadManager::default_dirs()` data directory (`%LOCALAPPDATA%\Mask\MaskDownloadManager\data\`):
 
-- **`mdm.db`** — Primary SQLite database (`WAL` journal mode, `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`).
+- **`mdm.db`** — Primary SQLite database (`WAL` journal mode, `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`, `cache_size = -2000` / 2 MiB page cache).
 - **`config.toml`** — Non-secret mirror of `AppSettings`.
 
 ---

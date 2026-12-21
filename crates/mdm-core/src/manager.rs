@@ -30,11 +30,10 @@ use mdm_models::{
     SpeedSample, StructuredError, TaskEventRecord, TorrentPreview, TorrentTaskMetadata,
     VideoAnalysis, VideoTaskMetadata, new_download_id,
 };
-use sysinfo::Networks;
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::clipboard::spawn_clipboard_monitor;
+use crate::clipboard::{ClipboardControl, normalize_url_key, spawn_clipboard_monitor};
 use crate::diagnostics::{LogBuffer, export_redacted_diagnostics};
 use crate::events::EventBus;
 use crate::notifications::send_notification;
@@ -64,6 +63,7 @@ pub struct DownloadManager {
     db: Database,
     settings: Arc<RwLock<AppSettings>>,
     clipboard_settings: Arc<RwLock<mdm_models::ClipboardSettings>>,
+    clipboard_control: ClipboardControl,
     tasks: Arc<RwLock<HashMap<DownloadId, DownloadTask>>>,
     segments: Arc<RwLock<HashMap<DownloadId, Vec<DownloadSegment>>>>,
     known_urls: Arc<RwLock<HashSet<String>>>,
@@ -135,12 +135,10 @@ impl DownloadManager {
         let mut seg_map = db.list_all_segments().unwrap_or_default();
         let mut url_set = HashSet::new();
 
+        let mut completed_to_check = Vec::new();
         for task in &mut all_tasks {
-            if task.status == DownloadState::Completed && !task.file_path.exists() {
-                task.file_missing = true;
-                if let Err(e) = db.upsert_task(task) {
-                    tracing::warn!(task_id = %task.id, error = %e, "Failed to persist missing-file flag");
-                }
+            if task.status == DownloadState::Completed && !task.file_missing {
+                completed_to_check.push((task.id.clone(), task.file_path.clone()));
             }
             if matches!(
                 task.status,
@@ -148,7 +146,12 @@ impl DownloadManager {
             ) {
                 seg_map.remove(&task.id);
             }
-            url_set.insert(task.url.clone());
+            if !matches!(
+                task.status,
+                DownloadState::Failed | DownloadState::Cancelled
+            ) {
+                url_set.insert(normalize_url_key(&task.url));
+            }
             task_map.insert(task.id.clone(), task.clone());
         }
 
@@ -191,14 +194,23 @@ impl DownloadManager {
 
         let auto_check = settings.engines.auto_check_updates;
         let auto_update = settings.engines.auto_update_engines;
+        let initial_clipboard_enabled = settings.clipboard.enabled;
         let schedules = db.list_schedules().unwrap_or_default();
+        let clipboard_control = spawn_clipboard_monitor(
+            initial_clipboard_enabled,
+            clipboard_settings.clone(),
+            known_urls.clone(),
+            events.clone(),
+            cancel_bg.clone(),
+        );
         let mgr = Arc::new(Self {
             db,
             settings: Arc::new(RwLock::new(settings)),
-            clipboard_settings: clipboard_settings.clone(),
+            clipboard_settings,
+            clipboard_control,
             tasks: Arc::new(RwLock::new(task_map)),
             segments: Arc::new(RwLock::new(seg_map)),
-            known_urls: known_urls.clone(),
+            known_urls,
             retry_timers: Arc::new(Mutex::new(HashMap::new())),
             queue: Arc::new(Mutex::new(queue)),
             schedules: Arc::new(RwLock::new(schedules)),
@@ -216,18 +228,54 @@ impl DownloadManager {
             aria2_engine,
             global_dl_limiter,
             update_tx,
-            events: events.clone(),
+            events,
             managed_engines_dir,
             default_downloads_dir,
             allow_local_http_targets,
             log_buffer,
-            cancel_bg: cancel_bg.clone(),
+            cancel_bg,
             started_at: Instant::now(),
         });
 
         mgr.spawn_engine_update_loop(update_rx);
         mgr.spawn_background_ticker();
-        spawn_clipboard_monitor(clipboard_settings, known_urls, events, cancel_bg);
+
+        // Defer completed-file existence checks off the startup critical path so large
+        // download histories on slow/AV-scanned drives never delay window launch.
+        if !completed_to_check.is_empty() {
+            let mgr_verify = mgr.clone();
+            tokio::spawn(async move {
+                let missing_ids = tokio::task::spawn_blocking(move || {
+                    completed_to_check
+                        .into_iter()
+                        .filter_map(|(id, path)| if !path.exists() { Some(id) } else { None })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                if !missing_ids.is_empty() {
+                    let mut changed = false;
+                    {
+                        let mut tasks = mgr_verify.tasks.write().await;
+                        for id in missing_ids {
+                            if let Some(task) = tasks.get_mut(&id)
+                                && task.status == DownloadState::Completed
+                                && !task.file_missing
+                            {
+                                task.file_missing = true;
+                                if let Err(e) = mgr_verify.db.upsert_task(task) {
+                                    tracing::warn!(task_id = %task.id, error = %e, "Failed to persist missing-file flag");
+                                }
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        mgr_verify.bump_version();
+                    }
+                }
+            });
+        }
 
         let mgr_engines = mgr.clone();
         tokio::spawn(async move {
@@ -274,13 +322,50 @@ impl DownloadManager {
         self.state_version.fetch_add(1, Ordering::Relaxed);
     }
 
+    async fn rebuild_known_urls(&self) {
+        let keys: HashSet<String> = {
+            let tasks = self.tasks.read().await;
+            tasks
+                .values()
+                .filter(|t| !matches!(t.status, DownloadState::Failed | DownloadState::Cancelled))
+                .map(|t| normalize_url_key(&t.url))
+                .collect()
+        };
+        *self.known_urls.write().await = keys;
+    }
+
     pub async fn snapshot(&self) -> ManagerSnapshot {
+        self.snapshot_with_segments(None, true).await
+    }
+
+    /// Lightweight UI snapshot that only clones segment data for `selected_task_id`
+    /// instead of copying every active task's segment map on each refresh tick.
+    pub async fn snapshot_for_ui(&self, selected_task_id: Option<&str>) -> ManagerSnapshot {
+        self.snapshot_with_segments(selected_task_id, false).await
+    }
+
+    async fn snapshot_with_segments(
+        &self,
+        selected_task_id: Option<&str>,
+        include_all_segments: bool,
+    ) -> ManagerSnapshot {
         // Read state_version BEFORE copying collections so the snapshot never claims
         // a newer version than the state it contains.
         let state_version = self.current_state_version();
         let mut tasks: Vec<DownloadTask> = self.tasks.read().await.values().cloned().collect();
         tasks.sort_by_key(|a| std::cmp::Reverse(a.created_at));
-        let segments = self.segments.read().await.clone();
+        let segments = if include_all_segments {
+            self.segments.read().await.clone()
+        } else if let Some(sel_id) = selected_task_id {
+            let guard = self.segments.read().await;
+            let mut one = HashMap::with_capacity(1);
+            if let Some(list) = guard.get(sel_id) {
+                one.insert(sel_id.to_string(), list.clone());
+            }
+            one
+        } else {
+            HashMap::new()
+        };
         let queue_guard = self.queue.lock().await;
         let queue_config = queue_guard.config.clone();
         let queue_items = queue_guard.items.clone();
@@ -920,7 +1005,10 @@ impl DownloadManager {
             .db
             .append_event(&id, "created", "Download task created");
 
-        self.known_urls.write().await.insert(task.url.clone());
+        self.known_urls
+            .write()
+            .await
+            .insert(normalize_url_key(&task.url));
         self.tasks.write().await.insert(id.clone(), task.clone());
 
         if auto_enqueue {
@@ -1283,13 +1371,12 @@ impl DownloadManager {
             ) {
                 let _ = self.db.insert_history_from_task(&task);
             }
-            self.known_urls.write().await.remove(&task.url);
         }
-
         // Global lock order: tasks -> segments -> queue.
         self.tasks.write().await.remove(id);
         self.segments.write().await.remove(id);
         self.queue.lock().await.remove(id);
+        self.rebuild_known_urls().await;
         self.db.delete_task(id)?;
         self.bump_version();
         self.events.publish(AppEvent::TaskRemoved(id.to_string()));
@@ -1325,12 +1412,7 @@ impl DownloadManager {
             }
         }
 
-        {
-            let mut urls = self.known_urls.write().await;
-            for (_, url, _) in &targets {
-                urls.remove(url);
-            }
-        }
+        self.rebuild_known_urls().await;
 
         let db = self.db.clone();
         let targets_for_io = targets.clone();
@@ -1531,6 +1613,7 @@ impl DownloadManager {
             tracing::warn!(task_id = %id, "Failed to persist refreshed task URL: {err}");
         }
         drop(tasks);
+        self.rebuild_known_urls().await;
         let _ = self
             .db
             .append_event(id, "url_refreshed", "Source URL updated by user");
@@ -1762,7 +1845,9 @@ impl DownloadManager {
             q.save_config();
         }
 
+        let clip_enabled = new_settings.clipboard.enabled;
         *self.clipboard_settings.write().await = new_settings.clipboard.clone();
+        self.clipboard_control.set_enabled(clip_enabled);
         let start_win = new_settings.general.start_with_windows;
         *self.settings.write().await = new_settings;
         self.bump_version();
@@ -2180,7 +2265,12 @@ impl DownloadManager {
             ) {
                 seg_map.remove(&task.id);
             }
-            url_set.insert(task.url.clone());
+            if !matches!(
+                task.status,
+                DownloadState::Failed | DownloadState::Cancelled
+            ) {
+                url_set.insert(normalize_url_key(&task.url));
+            }
             task_map.insert(task.id.clone(), task.clone());
         }
 
@@ -2248,6 +2338,7 @@ impl DownloadManager {
     }
 
     pub async fn shutdown(&self) {
+        self.clipboard_control.stop();
         self.cancel_bg.cancel();
         self.pause_all().await;
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2703,8 +2794,8 @@ impl DownloadManager {
         let cancel = self.cancel_bg.clone();
 
         tokio::spawn(async move {
-            let mut networks = Networks::new_with_refreshed_list();
             let mut tick_idx: u64 = 0;
+            let mut was_active = false;
 
             loop {
                 tokio::select! {
@@ -2717,26 +2808,28 @@ impl DownloadManager {
                 tick_idx += 1;
 
                 // 1. Sample download/upload speed for real-time Dashboard graph.
-                let (dl_bps, ul_bps) = {
+                // Avoid pushing flat zero samples every 500 ms while completely idle.
+                let (dl_bps, ul_bps, has_active) = {
                     let tasks = mgr.tasks.read().await;
                     let mut dl = 0_u64;
                     let mut ul = 0_u64;
+                    let mut active = false;
                     for t in tasks.values() {
                         if t.status.is_active() {
+                            active = true;
                             dl = dl.saturating_add(t.speed_bps);
                             ul = ul.saturating_add(t.upload_speed_bps);
                         }
                     }
-                    (dl, ul)
+                    (dl, ul, active)
                 };
 
-                {
-                    let mut peaks = mgr.session_peaks.lock().await;
-                    peaks.0 = peaks.0.max(dl_bps);
-                    peaks.1 = peaks.1.max(ul_bps);
-                }
-
-                {
+                if has_active || dl_bps > 0 || ul_bps > 0 || was_active {
+                    {
+                        let mut peaks = mgr.session_peaks.lock().await;
+                        peaks.0 = peaks.0.max(dl_bps);
+                        peaks.1 = peaks.1.max(ul_bps);
+                    }
                     let mut hist = mgr.speed_history.lock().await;
                     if hist.len() >= 600 {
                         hist.pop_front();
@@ -2747,21 +2840,12 @@ impl DownloadManager {
                         upload_bps: ul_bps,
                     });
                 }
+                was_active = has_active;
 
-                // 2. Check network interface availability every 2 seconds.
-                if tick_idx.is_multiple_of(4) {
-                    let has_iface = if let Ok(ref mut nets) = networks {
-                        nets.refresh(true);
-                        nets.iter().any(|(name, data)| {
-                            !name
-                                .to_string_lossy()
-                                .to_ascii_lowercase()
-                                .contains("loopback")
-                                && (data.total_received() > 0 || data.total_transmitted() > 0)
-                        })
-                    } else {
-                        true
-                    };
+                // 2. Check network interface availability (2 s when active, 10 s when idle).
+                let net_interval = if has_active { 4 } else { 20 };
+                if tick_idx.is_multiple_of(net_interval) {
+                    let has_iface = has_active_network_interface();
                     *mgr.network_online.write().await = has_iface || dl_bps > 0;
                 }
 
@@ -3051,4 +3135,36 @@ fn apply_windows_startup(enabled: bool) -> Result<()> {
     #[cfg(not(windows))]
     let _ = enabled;
     Ok(())
+}
+
+/// Checks whether at least one non-loopback network interface is up and has traffic
+/// without pulling in the heavy `sysinfo` crate.
+fn has_active_network_interface() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_TABLE2,
+        };
+        use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+        unsafe {
+            let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+            if GetIfTable2(&mut table) != 0 || table.is_null() {
+                return true;
+            }
+            let rows =
+                std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+            let online = rows.iter().any(|row| {
+                row.Type != IF_TYPE_SOFTWARE_LOOPBACK
+                    && row.OperStatus == IfOperStatusUp
+                    && (row.InOctets > 0 || row.OutOctets > 0)
+            });
+            FreeMibTable(table.cast());
+            online
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }

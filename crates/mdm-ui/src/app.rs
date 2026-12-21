@@ -111,6 +111,7 @@ pub struct MdmApp {
     confirm_exit_open: bool,
     force_exit: bool,
     shutdown_started: bool,
+    window_hidden: bool,
     tray: Option<TrayBundle>,
     cached_events: Arc<Mutex<(String, u64, Vec<mdm_models::TaskEventRecord>)>>,
     last_palette_key: Option<(ThemeMode, AccentColor, bool, bool)>,
@@ -193,9 +194,9 @@ impl MdmApp {
         cc: &eframe::CreationContext<'_>,
         manager: Arc<DownloadManager>,
         rt: Handle,
+        initial_snapshot: ManagerSnapshot,
         start_minimized: bool,
     ) -> Self {
-        let initial_snapshot = rt.block_on(manager.snapshot());
         let default_dir = initial_snapshot
             .settings
             .general
@@ -267,6 +268,7 @@ impl MdmApp {
             confirm_exit_open: false,
             force_exit: false,
             shutdown_started: false,
+            window_hidden: start_minimized,
             tray,
             cached_events: Arc::new(Mutex::new((String::new(), 0, Vec::new()))),
             last_palette_key: None,
@@ -277,6 +279,10 @@ impl MdmApp {
     }
 
     fn request_snapshot(&mut self) {
+        if self.window_hidden {
+            self.snapshot_dirty = true;
+            return;
+        }
         if self.snapshot_in_flight {
             self.snapshot_dirty = true;
             return;
@@ -286,8 +292,9 @@ impl MdmApp {
         self.last_snapshot_req = Instant::now();
         let mgr = self.manager.clone();
         let tx = self.async_tx.clone();
+        let selected = self.selected_task_id.clone();
         self.rt.spawn(async move {
-            let snap = mgr.snapshot().await;
+            let snap = mgr.snapshot_for_ui(selected.as_deref()).await;
             let _ = tx.send(AsyncResult::Snapshot(Box::new(snap)));
         });
     }
@@ -553,6 +560,19 @@ impl MdmApp {
             match ev {
                 AppEvent::ClipboardUrlDetected(cand) => {
                     let clip_cfg = &self.snapshot.settings.clipboard;
+                    if clip_cfg.ignore_duplicate_urls {
+                        let cand_key = mdm_core::clipboard::normalize_url_key(&cand.url);
+                        let already_present = self.snapshot.tasks.iter().any(|t| {
+                            !matches!(
+                                t.status,
+                                mdm_models::DownloadState::Failed
+                                    | mdm_models::DownloadState::Cancelled
+                            ) && mdm_core::clipboard::normalize_url_key(&t.url) == cand_key
+                        });
+                        if already_present {
+                            continue;
+                        }
+                    }
                     let confirm_dl = self.snapshot.settings.general.confirm_before_download;
                     if cand.detected_engine == DownloadEngineKind::Http
                         && clip_cfg.auto_add_direct_links
@@ -676,6 +696,7 @@ impl MdmApp {
                         }
                     } else {
                         self.clipboard_candidate = Some(cand);
+                        self.window_hidden = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
@@ -730,6 +751,7 @@ impl MdmApp {
         self.toasts.retain(|t| t.expires_at > now_time);
 
         let mut drop_tray = false;
+        let mut restored_from_tray = false;
         if let Some(ref tray) = self.tray {
             while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
                 if let TrayIconEvent::Click {
@@ -737,12 +759,16 @@ impl MdmApp {
                     ..
                 } = ev
                 {
+                    self.window_hidden = false;
+                    restored_from_tray = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
             }
             while let Ok(ev) = MenuEvent::receiver().try_recv() {
                 if ev.id == tray.open_id {
+                    self.window_hidden = false;
+                    restored_from_tray = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 } else if ev.id == tray.pause_all_id {
@@ -777,6 +803,9 @@ impl MdmApp {
         }
         if drop_tray {
             self.tray = None;
+        }
+        if restored_from_tray {
+            self.request_snapshot();
         }
     }
 
@@ -868,6 +897,7 @@ impl MdmApp {
                     }
                     self.torrent_selected_draft = None;
                     self.selected_task_id = Some(id);
+                    self.request_snapshot();
                 }
                 UiCommand::OpenRefreshUrlModal(id) => {
                     if let Some(t) = self.snapshot.tasks.iter().find(|t| t.id == id) {
@@ -1053,6 +1083,7 @@ impl MdmApp {
                     });
                 }
                 UiCommand::OpenAddHttpModal(url_opt) => {
+                    self.add_http_modal.clear_inputs();
                     self.add_http_modal.save_dir =
                         self.snapshot.settings.general.default_download_dir.clone();
                     self.add_http_modal.torrent_save_dir =
@@ -1062,25 +1093,17 @@ impl MdmApp {
                     self.add_http_modal
                         .apply_video_settings(&self.snapshot.settings.video);
                     self.add_http_modal.mode = AddUrlMode::Auto;
-                    self.add_http_modal.url_last_edited_at = None;
-                    self.add_http_modal.pending_analyze_url.clear();
-                    self.add_http_modal.analyze_playlist = false;
                     if let Some(u) = url_opt {
                         let clean = u.trim().trim_matches('"').to_string();
                         self.add_http_modal.analyze_playlist =
                             mdm_core::is_explicit_playlist_url(&clean);
                         self.add_http_modal.url = clean.clone();
-                        self.add_http_modal.last_analyzed_url.clear();
-                        self.add_http_modal.analysis = None;
-                        self.add_http_modal.analysis_error = None;
-                        self.add_http_modal.last_inspected_torrent.clear();
-                        self.add_http_modal.torrent_preview = None;
-                        self.add_http_modal.torrent_error = None;
                         self.add_http_modal.torrent_is_file = PathBuf::from(&clean).exists();
                     }
                     self.add_http_modal.open = true;
                 }
                 UiCommand::OpenAddDirectModal(url_opt) => {
+                    self.add_http_modal.clear_inputs();
                     self.add_http_modal.save_dir =
                         self.snapshot.settings.general.default_download_dir.clone();
                     self.add_http_modal.torrent_save_dir =
@@ -1094,6 +1117,7 @@ impl MdmApp {
                     self.add_http_modal.open = true;
                 }
                 UiCommand::OpenAddVideoModal(url_opt) => {
+                    self.add_http_modal.clear_inputs();
                     self.add_http_modal.save_dir =
                         self.snapshot.settings.general.default_download_dir.clone();
                     self.add_http_modal.torrent_save_dir =
@@ -1103,21 +1127,16 @@ impl MdmApp {
                     self.add_http_modal
                         .apply_video_settings(&self.snapshot.settings.video);
                     self.add_http_modal.mode = AddUrlMode::Video;
-                    self.add_http_modal.url_last_edited_at = None;
-                    self.add_http_modal.pending_analyze_url.clear();
-                    self.add_http_modal.analyze_playlist = false;
                     if let Some(u) = url_opt {
                         let clean = u.trim().trim_matches('"').to_string();
                         self.add_http_modal.analyze_playlist =
                             mdm_core::is_explicit_playlist_url(&clean);
                         self.add_http_modal.url = clean;
-                        self.add_http_modal.last_analyzed_url.clear();
-                        self.add_http_modal.analysis = None;
-                        self.add_http_modal.analysis_error = None;
                     }
                     self.add_http_modal.open = true;
                 }
                 UiCommand::OpenAddTorrentModal(src_opt) => {
+                    self.add_http_modal.clear_inputs();
                     self.add_http_modal.save_dir =
                         self.snapshot.settings.general.default_download_dir.clone();
                     self.add_http_modal.torrent_save_dir =
@@ -1131,8 +1150,6 @@ impl MdmApp {
                         self.add_http_modal.url = clean.clone();
                         self.add_http_modal.torrent_is_file = is_file;
                         self.add_http_modal.last_inspected_torrent = clean.clone();
-                        self.add_http_modal.torrent_preview = None;
-                        self.add_http_modal.torrent_error = None;
                         self.add_http_modal.loading_torrent_preview = true;
                         let mgr2 = self.manager.clone();
                         let tx2 = self.async_tx.clone();
@@ -1165,12 +1182,14 @@ impl eframe::App for MdmApp {
             || self.snapshot.engines.iter().any(|e| e.active_op.is_some())
             || self.snapshot.auto_exit_countdown_secs.is_some()
             || !self.toasts.is_empty();
-        let interval = if active_work {
+        let interval = if self.window_hidden {
+            Duration::from_millis(1000)
+        } else if active_work {
             Duration::from_millis(1000 / hz)
         } else {
             Duration::from_millis(1000)
         };
-        if self.last_snapshot_req.elapsed() >= interval {
+        if !self.window_hidden && self.last_snapshot_req.elapsed() >= interval {
             let latest_ver = self.manager.current_state_version();
             if active_work || latest_ver != self.snapshot.state_version {
                 self.request_snapshot();
@@ -1183,6 +1202,7 @@ impl eframe::App for MdmApp {
         // Handle window close request (minimize to tray or confirm active downloads).
         if ctx.input(|i| i.viewport().close_requested()) && !self.force_exit {
             if self.snapshot.settings.general.minimize_to_tray {
+                self.window_hidden = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else if self
@@ -1244,6 +1264,7 @@ impl eframe::App for MdmApp {
             } else if self.refresh_url_modal.open {
                 self.refresh_url_modal.open = false;
             } else if self.add_http_modal.open {
+                self.add_http_modal.clear_inputs();
                 self.add_http_modal.open = false;
             } else if !typing {
                 self.selected_task_id = None;

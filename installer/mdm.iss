@@ -1,7 +1,7 @@
 ; Mask Download Manager (MDM) Inno Setup Installer Script
 #define MyAppName "Mask Download Manager"
 #ifndef MyAppVersion
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #endif
 #define MyAppPublisher "Mask Download Manager Contributors"
 #define MyAppExeName "mdm.exe"

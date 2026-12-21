@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use mdm_models::{AppEvent, ClipboardCandidate, ClipboardSettings, DownloadEngineKind};
@@ -8,6 +8,51 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::events::EventBus;
+
+#[derive(Default)]
+struct ClipboardSignalState {
+    enabled: bool,
+    stopped: bool,
+}
+
+/// Lightweight condvar signal that parks the clipboard monitor thread completely
+/// while monitoring is disabled (zero wakeups, zero polling CPU).
+#[derive(Clone)]
+pub struct ClipboardControl {
+    inner: Arc<(Mutex<ClipboardSignalState>, Condvar)>,
+}
+
+impl ClipboardControl {
+    fn new(initial_enabled: bool) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(ClipboardSignalState {
+                    enabled: initial_enabled,
+                    stopped: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        let (lock, cv) = &*self.inner;
+        if let Ok(mut state) = lock.lock()
+            && state.enabled != enabled
+        {
+            state.enabled = enabled;
+            cv.notify_all();
+        }
+    }
+
+    pub fn stop(&self) {
+        let (lock, cv) = &*self.inner;
+        if let Ok(mut state) = lock.lock() {
+            state.stopped = true;
+            cv.notify_all();
+        }
+    }
+}
 
 const VIDEO_HOSTS: &[&str] = &[
     "youtube.com",
@@ -41,6 +86,33 @@ pub fn matches_domain(host: &str, domain: &str) -> bool {
         return true;
     }
     h.len() > d.len() && h.ends_with(&d) && h.as_bytes()[h.len() - d.len() - 1] == b'.'
+}
+
+/// Normalizes a URL or magnet URI for duplicate detection in clipboard monitoring.
+/// Trims whitespace/quotes, lowercases scheme/host via `Url::parse`, and extracts
+/// the canonical lowercase `btih` info-hash for magnet links.
+pub fn normalize_url_key(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some((_, query)) = lower.split_once('?')
+        && lower.starts_with("magnet:?")
+    {
+        for param in query.split('&') {
+            if let Some(hash) = param.strip_prefix("xt=urn:btih:")
+                && !hash.is_empty()
+            {
+                return format!("magnet:?xt=urn:btih:{hash}");
+            }
+        }
+        return lower;
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        return parsed.into();
+    }
+    trimmed.to_string()
 }
 
 pub fn classify_url(raw: &str) -> Option<DownloadEngineKind> {
@@ -79,30 +151,43 @@ pub fn classify_url(raw: &str) -> Option<DownloadEngineKind> {
 }
 
 pub fn spawn_clipboard_monitor(
+    initial_enabled: bool,
     settings_lock: Arc<RwLock<ClipboardSettings>>,
     known_urls: Arc<RwLock<HashSet<String>>>,
     events: EventBus,
     cancel: CancellationToken,
-) {
+) -> ClipboardControl {
+    let control = ClipboardControl::new(initial_enabled);
+    let signal = control.inner.clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
-    let (enabled_tx, enabled_rx) = std::sync::mpsc::channel::<bool>();
 
-    // Reuse a single `arboard::Clipboard` handle on a dedicated OS thread instead of
-    // creating a brand-new clipboard handle via `spawn_blocking` every 900 ms.
+    // Park the OS thread completely on a Condvar while clipboard monitoring is disabled
+    // (dropping the `arboard::Clipboard` handle) so idle usage is zero wakeups & zero CPU.
     let cancel_thread = cancel.clone();
     std::thread::Builder::new()
         .name("mdm-clipboard".to_string())
         .spawn(move || {
-            let mut cb = arboard::Clipboard::new().ok();
-            let mut enabled = false;
+            let mut cb: Option<arboard::Clipboard> = None;
             loop {
-                if cancel_thread.is_cancelled() {
-                    break;
-                }
-                while let Ok(next) = enabled_rx.try_recv() {
-                    enabled = next;
-                }
-                if enabled {
+                let is_enabled = {
+                    let (lock, cv) = &*signal;
+                    let Ok(mut state) = lock.lock() else {
+                        break;
+                    };
+                    while !state.enabled && !state.stopped && !cancel_thread.is_cancelled() {
+                        cb = None;
+                        state = match cv.wait(state) {
+                            Ok(s) => s,
+                            Err(_) => return,
+                        };
+                    }
+                    if state.stopped || cancel_thread.is_cancelled() {
+                        break;
+                    }
+                    state.enabled
+                };
+
+                if is_enabled {
                     if cb.is_none() {
                         cb = arboard::Clipboard::new().ok();
                     }
@@ -112,25 +197,23 @@ pub fn spawn_clipboard_monitor(
                         let _ = tx.try_send(text);
                     }
                 }
-                std::thread::sleep(Duration::from_millis(900));
+
+                let (lock, cv) = &*signal;
+                if let Ok(state) = lock.lock() {
+                    if state.stopped || cancel_thread.is_cancelled() {
+                        break;
+                    }
+                    let _ = cv.wait_timeout(state, Duration::from_millis(900));
+                }
             }
         })
         .ok();
 
     tokio::spawn(async move {
         let mut last_seen = String::new();
-        let mut last_enabled = false;
-        let mut sync_tick = tokio::time::interval(Duration::from_millis(500));
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = sync_tick.tick() => {
-                    let now_enabled = settings_lock.read().await.enabled;
-                    if now_enabled != last_enabled {
-                        last_enabled = now_enabled;
-                        let _ = enabled_tx.send(now_enabled);
-                    }
-                }
                 Some(text) = rx.recv() => {
                     let cfg = settings_lock.read().await.clone();
                     if !cfg.enabled {
@@ -158,7 +241,8 @@ pub fn spawn_clipboard_monitor(
                         continue;
                     }
 
-                    if cfg.ignore_duplicate_urls && known_urls.read().await.contains(&trimmed) {
+                    let dedup_key = normalize_url_key(&trimmed);
+                    if cfg.ignore_duplicate_urls && known_urls.read().await.contains(&dedup_key) {
                         continue;
                     }
 
@@ -170,6 +254,8 @@ pub fn spawn_clipboard_monitor(
             }
         }
     });
+
+    control
 }
 
 #[cfg(test)]
@@ -184,6 +270,18 @@ mod tests {
         assert_eq!(
             classify_url("\"https://www.youtube.com/watch?v=1\""),
             Some(DownloadEngineKind::Video)
+        );
+    }
+
+    #[test]
+    fn normalize_url_key_handles_casing_quotes_and_magnets() {
+        assert_eq!(
+            normalize_url_key("  \"HTTPS://Example.COM:443/file.zip\"  "),
+            "https://example.com/file.zip"
+        );
+        assert_eq!(
+            normalize_url_key("magnet:?xt=urn:btih:ABCDEF1234&dn=Movie&tr=udp://a"),
+            normalize_url_key("magnet:?dn=Other&xt=urn:btih:abcdef1234")
         );
     }
 }

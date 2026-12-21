@@ -139,6 +139,8 @@ fn main() -> anyhow::Result<()> {
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
         .enable_all()
         .thread_name("mdm-tokio")
         .build()?;
@@ -175,6 +177,7 @@ fn main() -> anyhow::Result<()> {
                 cc,
                 Arc::clone(&manager),
                 rt_handle,
+                initial_snap,
                 cli.start_minimized,
             )))
         }),

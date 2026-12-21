@@ -30,7 +30,47 @@ use crate::throttle::BandwidthLimiter;
 use crate::traits::{DownloadEngine, EngineCapabilities, EngineUpdate, EngineUpdateTx};
 
 const MIN_SEGMENT_SIZE: u64 = 256 * 1024; // 256 KiB
-const WRITE_BUFFER_BYTES: usize = 512 * 1024; // 512 KiB positional write batching
+const WRITE_BUFFER_BYTES: usize = 128 * 1024; // 128 KiB positional write batching
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClientCacheKey {
+    connect_timeout_secs: u64,
+    read_timeout_secs: u64,
+    verify_tls: bool,
+    allow_local_targets: bool,
+    proxy_url: Option<String>,
+    proxy_username: Option<String>,
+    proxy_password: Option<String>,
+}
+
+impl ClientCacheKey {
+    fn from_cfg_and_meta(cfg: &HttpEngineConfig, meta: &HttpTaskMetadata) -> Self {
+        let task_proxy = meta.proxy_url.as_deref().filter(|s| !s.trim().is_empty());
+        let global_proxy = cfg.proxy_url.as_deref().filter(|s| !s.trim().is_empty());
+        let using_global_proxy = task_proxy.is_none() && global_proxy.is_some();
+        Self {
+            connect_timeout_secs: meta
+                .connect_timeout_secs
+                .unwrap_or(cfg.connect_timeout_secs),
+            read_timeout_secs: meta.read_timeout_secs.unwrap_or(cfg.read_timeout_secs),
+            verify_tls: cfg.verify_tls,
+            allow_local_targets: cfg.allow_local_targets,
+            proxy_url: task_proxy.or(global_proxy).map(|s| s.trim().to_string()),
+            proxy_username: if using_global_proxy {
+                cfg.proxy_username.clone()
+            } else {
+                None
+            },
+            proxy_password: if using_global_proxy {
+                cfg.proxy_password.clone()
+            } else {
+                None
+            },
+        }
+    }
+}
+
+type ClientCache = Arc<RwLock<Option<(ClientCacheKey, Client)>>>;
 
 /// Sleeps with exponential backoff and deterministic jitter, returning `false`
 /// immediately if `cancel` or `fallback` fires so pause/cancel never stalls 16s.
@@ -120,6 +160,7 @@ pub struct HttpEngine {
     config: Arc<RwLock<HttpEngineConfig>>,
     global_limiter: BandwidthLimiter,
     active: Arc<Mutex<HashMap<DownloadId, Arc<Mutex<ActiveHandle>>>>>,
+    client_cache: ClientCache,
 }
 
 impl HttpEngine {
@@ -129,11 +170,13 @@ impl HttpEngine {
             config: Arc::new(RwLock::new(config)),
             global_limiter,
             active: Arc::new(Mutex::new(HashMap::new())),
+            client_cache: Arc::new(RwLock::new(None)),
         }
     }
 
     pub async fn update_config(&self, config: HttpEngineConfig) {
         *self.config.write().await = config;
+        *self.client_cache.write().await = None;
     }
 
     pub async fn set_task_speed_limit(&self, id: &str, limit_bps: Option<u64>) {
@@ -150,7 +193,7 @@ impl HttpEngine {
     ) -> Result<ProbeResult, StructuredError> {
         let cfg = self.config.read().await.clone();
         let (parsed_url, _kind) = validate_url(raw_url, cfg.allow_ftp, cfg.allow_local_targets)?;
-        let client = build_client(&cfg, meta)?;
+        let client = get_or_build_client(&self.client_cache, &cfg, meta).await?;
         let headers = build_request_headers(&cfg, meta)?;
 
         // Try HEAD first; fall back to GET with Range: bytes=0-0 if HEAD is unsupported.
@@ -237,6 +280,7 @@ impl HttpEngine {
         let config_lock = self.config.clone();
         let global_limiter = self.global_limiter.clone();
         let active_map = self.active.clone();
+        let client_cache = self.client_cache.clone();
 
         tokio::spawn(async move {
             let result = execute_http_download(
@@ -248,6 +292,7 @@ impl HttpEngine {
                 task_limiter,
                 cancel_token.clone(),
                 handle.clone(),
+                client_cache,
                 tx.clone(),
             )
             .await;
@@ -381,6 +426,7 @@ async fn execute_http_download(
     task_limiter: BandwidthLimiter,
     cancel_token: CancellationToken,
     handle: Arc<Mutex<ActiveHandle>>,
+    client_cache: ClientCache,
     tx: EngineUpdateTx,
 ) -> Result<RunOutcome, StructuredError> {
     let cfg = config_lock.read().await.clone();
@@ -404,7 +450,7 @@ async fn execute_http_download(
     });
 
     let (parsed_url, _) = validate_url(&task.url, cfg.allow_ftp, cfg.allow_local_targets)?;
-    let client = build_client(&cfg, &meta)?;
+    let client = get_or_build_client(&client_cache, &cfg, &meta).await?;
     let mut headers = build_request_headers(&cfg, &meta)?;
 
     // Probe server metadata so we know total_size, Accept-Ranges, ETag, Last-Modified.
@@ -1242,20 +1288,25 @@ async fn flush_write_buf(
         return Ok(());
     }
     let len = write_buf.len() as u64;
-    let data = std::mem::replace(write_buf, Vec::with_capacity(WRITE_BUFFER_BYTES));
+    let data = std::mem::take(write_buf);
     let file_clone = shared_file.clone();
     let offset = *buf_start_offset;
-    let write_res = tokio::task::spawn_blocking(move || write_at(&file_clone, offset, &data))
-        .await
-        .map_err(|e| {
-            StructuredError::new(
-                mdm_models::ErrorCategory::Internal,
-                "Disk write task failed.",
-                e.to_string(),
-                "Retry download.",
-                true,
-            )
-        })?;
+    let (write_res, mut reused) = tokio::task::spawn_blocking(move || {
+        let res = write_at(&file_clone, offset, &data);
+        (res, data)
+    })
+    .await
+    .map_err(|e| {
+        StructuredError::new(
+            mdm_models::ErrorCategory::Internal,
+            "Disk write task failed.",
+            e.to_string(),
+            "Retry download.",
+            true,
+        )
+    })?;
+    reused.clear();
+    *write_buf = reused;
     if let Err(io_err) = write_res {
         return Err(map_io_error(&io_err, partial_path));
     }
@@ -1612,6 +1663,32 @@ async fn send_with_safe_redirects(
     Err(StructuredError::security_violation(
         "Too many HTTP redirects",
     ))
+}
+
+async fn get_or_build_client(
+    cache: &ClientCache,
+    cfg: &HttpEngineConfig,
+    meta: &HttpTaskMetadata,
+) -> Result<Client, StructuredError> {
+    let key = ClientCacheKey::from_cfg_and_meta(cfg, meta);
+    {
+        let guard = cache.read().await;
+        if let Some((cached_key, client)) = guard.as_ref()
+            && *cached_key == key
+        {
+            return Ok(client.clone());
+        }
+    }
+    let client = build_client(cfg, meta)?;
+    // Cache the default/global-config client without letting one-off per-task overrides churn it.
+    let is_task_override = meta
+        .proxy_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !is_task_override {
+        *cache.write().await = Some((key, client.clone()));
+    }
+    Ok(client)
 }
 
 fn build_client(

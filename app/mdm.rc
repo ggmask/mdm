@@ -1,8 +1,8 @@
 IDI_ICON1 ICON "../assets/icons/icon.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,2,0,0
+PRODUCTVERSION 1,2,0,0
 FILEOS 0x00040004L
 FILETYPE 0x00000001L
 BEGIN
@@ -12,11 +12,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Mask Download Manager Contributors"
             VALUE "FileDescription", "Mask Download Manager"
-            VALUE "FileVersion", "1.1.0"
+            VALUE "FileVersion", "1.2.0"
             VALUE "InternalName", "mdm"
             VALUE "OriginalFilename", "mdm.exe"
             VALUE "ProductName", "Mask Download Manager"
-            VALUE "ProductVersion", "1.1.0"
+            VALUE "ProductVersion", "1.2.0"
         END
     END
     BLOCK "VarFileInfo"

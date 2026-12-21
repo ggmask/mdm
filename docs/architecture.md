@@ -45,10 +45,10 @@ Mask Download Manager (MDM) is structured as a six-crate Rust workspace enforcin
    - Central `DownloadManager` coordinating task lifecycle, engine dispatch, segment persistence, retry backoff, SHA-256 verification, optional ZIP extraction, and `state_version` tracking.
    - `QueueManager` concurrency/connection slot allocation, `scheduler` evaluator (5-second ticks), opt-in `ClipboardMonitor`, coalesced Windows PowerShell toast `NotificationManager`, `EventBus`, and secret-redacting `LogBuffer`.
 5. **`mdm-ui`** (`crates/mdm-ui`)
-   - `egui` / `eframe` native desktop UI polling `ManagerSnapshot` without blocking the render thread.
-   - Throttled idle repaints and `state_version` change detection, cached `MdmPalette` themes, Lucide SVG vector icon rasterizer (`resvg`), real-time `egui_plot` speed graphs, modal workflows, and Windows system tray (`tray-icon` + `muda`).
+   - `egui` / `eframe` native desktop UI using the lightweight `glow` OpenGL renderer, polling `ManagerSnapshot` (`snapshot_for_ui` clones segments only for the selected Inspector task) without blocking the render thread.
+   - Throttled idle repaints and hidden-to-tray pause, `state_version` change detection, cached `MdmPalette` themes (Cyan default accent), dynamic Light/Dark theme-aware brand icons, Lucide SVG vector icon rasterizer (`resvg`), real-time `egui_plot` speed graphs, auto-clearing modal workflows, and Windows system tray (`tray-icon` + `muda`).
 6. **`mdm-app`** (`app`)
-   - Configures Windows subsystem (`windows_subsystem = "windows"` on release builds), enforces a Windows single-instance named mutex, embeds the multi-size app icon and `VERSIONINFO` (`app/build.rs` + `app/mdm.rc`), parses CLI flags (`--minimized`, `--data-dir`, `--downloads-dir`, `--help`, `--version`), initializes `tracing` + `LogBuffer`, builds the multi-threaded Tokio runtime, runs `eframe::run_native`, and guarantees `DownloadManager::shutdown()` on exit.
+   - Configures Windows subsystem (`windows_subsystem = "windows"` on release builds), enforces a Windows single-instance named mutex, embeds the multi-size app icon and `VERSIONINFO` (`app/build.rs` + `app/mdm.rc`), parses CLI flags (`--minimized`, `--data-dir`, `--downloads-dir`, `--help`, `--version`), initializes `tracing` + `LogBuffer`, builds the tuned Tokio runtime (`worker_threads(2)`, `max_blocking_threads(8)`), runs `eframe::run_native`, and guarantees `DownloadManager::shutdown()` on exit.
 
 ---
 
