@@ -7,8 +7,8 @@ body:
     id: version
     attributes:
       label: MDM Version
-      description: Found in Settings -> About (e.g. 1.2.0)
-      placeholder: "1.2.0"
+      description: Found in Settings -> About (e.g. 1.2.1)
+      placeholder: "1.2.1"
     validations:
       required: true
   - type: input

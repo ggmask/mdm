@@ -2185,7 +2185,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mdm-app"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -2198,7 +2198,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-database"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2236,7 +2236,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-engines"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-models"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "chrono",
  "serde",
@@ -2274,7 +2274,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-ui"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "chrono",

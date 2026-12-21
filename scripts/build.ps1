@@ -38,7 +38,7 @@ cargo test --workspace
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $cargoToml = Get-Content "Cargo.toml" -Raw
-$appVer = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "1.2.0" }
+$appVer = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "1.2.1" }
 
 if ($Release) {
     Write-Host "Building release binary..."
