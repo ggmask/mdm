@@ -2,8 +2,8 @@
 
 ## Prerequisites
 
-1. **Rust Toolchain**: Stable `rustup` toolchain (`1.88+`, Edition `2024`) targeting `x86_64-pc-windows-msvc`.
-2. **MSVC Build Tools & Windows SDK**: Visual Studio Build Tools with the C++ desktop workload (`link.exe`, UCRT, Windows 10/11 SDK headers and `.lib` files).
+1. **Rust Toolchain**: Stable `rustup` toolchain (`1.88+`, Edition `2024`) targeting `x86_64-pc-windows-msvc` and/or `aarch64-pc-windows-msvc`.
+2. **MSVC Build Tools & Windows SDK**: Visual Studio Build Tools with the C++ desktop workload (`link.exe`, UCRT, Windows 10/11 SDK headers and `.lib` files). Add the **C++ ARM64/ARM64EC build tools** component in Visual Studio Installer to compile `aarch64-pc-windows-msvc` locally.
 3. **Static CRT**: Configured in [`.cargo/config.toml`](../.cargo/config.toml) (`+crt-static`) so release binaries run cleanly without separate VC++ redistributables.
 4. **Inno Setup 6** *(optional)*: `ISCC.exe` (auto-detected on `PATH`, `Program Files (x86)`, `Program Files`, or `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`) to generate the Windows installer.
 
@@ -58,11 +58,17 @@ cargo test -p mdm-ui
 ## Building the Release Binary & Installer
 
 ```powershell
-# Run tests + build target\release\mdm.exe & mdm-portable-v1.2.1.exe
+# Run tests + build x64 release (target\x86_64-pc-windows-msvc\release\portable-x64-v1.3.0.exe)
 .\scripts\build.ps1 -Release
 
-# Run tests + build release + compile Windows installer (target\installer\mdm-installer-v1.2.1.exe)
+# Run tests + build x64 release + compile installer (target\installer\setup-x64-v1.3.0.exe)
 .\scripts\build.ps1 -Release -Installer
+
+# Build ARM64 release + installer (outputs portable-arm64-v1.3.0.exe & setup-arm64-v1.3.0.exe)
+.\scripts\build.ps1 -Arch arm64 -Release -Installer
+
+# Build both x64 and ARM64 release binaries + installers
+.\scripts\build.ps1 -Arch both -Release -Installer
 ```
 
 The Inno Setup script ([`installer/mdm.iss`](../installer/mdm.iss)) packages:

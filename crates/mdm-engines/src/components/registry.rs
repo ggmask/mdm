@@ -124,11 +124,26 @@ pub fn clean_release_tag(tag: &str) -> String {
         .to_string()
 }
 
-/// Selects the appropriate Windows x64 binary/archive asset and mandatory checksum source
-/// from a GitHub `/releases/latest` JSON payload.
+/// Selects the appropriate Windows binary/archive asset and mandatory checksum source
+/// from a GitHub `/releases/latest` JSON payload for the current target architecture.
 pub fn select_release_asset(
     kind: ManagedEngineKind,
     release_json: &Value,
+) -> anyhow::Result<SelectedReleaseAsset> {
+    select_release_asset_for_arch(kind, release_json, cfg!(target_arch = "aarch64"))
+}
+
+/// Selects the appropriate Windows binary/archive asset and mandatory checksum source
+/// from a GitHub `/releases/latest` JSON payload with explicit ARM64 preference.
+///
+/// On Windows ARM64, prefers native ARM64 builds for `yt-dlp` (`yt-dlp_arm64.exe`) and
+/// `Deno` (`deno-aarch64-pc-windows-msvc.zip`), and falls back to x64 builds (which run
+/// under Windows 11 x64 emulation) for `FFmpeg` (`GyanD/codexffmpeg`) and `aria2`, whose
+/// upstream repositories do not publish Windows ARM64 releases.
+pub fn select_release_asset_for_arch(
+    kind: ManagedEngineKind,
+    release_json: &Value,
+    prefer_arm64: bool,
 ) -> anyhow::Result<SelectedReleaseAsset> {
     let raw_tag = release_json
         .get("tag_name")
@@ -143,15 +158,17 @@ pub fn select_release_asset(
 
     let asset = assets
         .iter()
-        .find(|a| {
-            let Some(name) = a.get("name").and_then(|n| n.as_str()) else {
-                return false;
-            };
-            matches_component_asset(kind, name)
+        .filter_map(|a| {
+            let name = a.get("name").and_then(|n| n.as_str())?;
+            let score = score_component_asset(kind, name, prefer_arm64);
+            (score > 0).then_some((score, a))
         })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, a)| a)
         .ok_or_else(|| {
+            let arch = if prefer_arm64 { "ARM64/x64" } else { "x64" };
             anyhow::anyhow!(
-                "No compatible Windows x64 release asset found for {}",
+                "No compatible Windows {arch} release asset found for {}",
                 spec_for(kind).display_name
             )
         })?;
@@ -190,21 +207,48 @@ pub fn select_release_asset(
     })
 }
 
-fn matches_component_asset(kind: ManagedEngineKind, name: &str) -> bool {
+fn score_component_asset(kind: ManagedEngineKind, name: &str, prefer_arm64: bool) -> u8 {
     let lower = name.to_ascii_lowercase();
     match kind {
-        ManagedEngineKind::YtDlp => name == "yt-dlp.exe",
+        ManagedEngineKind::YtDlp => {
+            if prefer_arm64 && name == "yt-dlp_arm64.exe" {
+                2
+            } else if name == "yt-dlp.exe" {
+                1
+            } else {
+                0
+            }
+        }
         ManagedEngineKind::Ffmpeg => {
-            lower.starts_with("ffmpeg-")
+            let matches_essentials = lower.starts_with("ffmpeg-")
                 && lower.ends_with("-essentials_build.zip")
-                && !lower.contains("arm64")
                 && !lower.contains("linux")
-                && !lower.contains("macos")
+                && !lower.contains("macos");
+            if !matches_essentials {
+                0
+            } else if lower.contains("arm64") {
+                if prefer_arm64 { 2 } else { 0 }
+            } else {
+                1
+            }
         }
         ManagedEngineKind::Aria2 => {
-            lower.starts_with("aria2-") && lower.contains("win-64bit") && lower.ends_with(".zip")
+            if lower.starts_with("aria2-") && lower.contains("win-64bit") && lower.ends_with(".zip")
+            {
+                1
+            } else {
+                0
+            }
         }
-        ManagedEngineKind::Deno => lower == "deno-x86_64-pc-windows-msvc.zip",
+        ManagedEngineKind::Deno => {
+            if prefer_arm64 && lower == "deno-aarch64-pc-windows-msvc.zip" {
+                2
+            } else if lower == "deno-x86_64-pc-windows-msvc.zip" {
+                1
+            } else {
+                0
+            }
+        }
     }
 }
 

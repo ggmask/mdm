@@ -63,12 +63,12 @@ Located in [`crates/mdm-engines/src/aria2/mod.rs`](../crates/mdm-engines/src/ari
 
 Located in [`crates/mdm-engines/src/components/`](../crates/mdm-engines/src/components/):
 
-- Manages four Windows x64 components from strict upstream GitHub repositories (`registry.rs`):
-  - **yt-dlp** (`yt-dlp/yt-dlp`) — Direct executable + SHA2-256 verification file
-  - **FFmpeg & FFprobe** (`GyanD/codexffmpeg`) — ZIP archive + `.sha256` verification
-  - **aria2** (`aria2/aria2`) — ZIP archive + pinned SHA-256 digest
-  - **Deno** (`denoland/deno`) — ZIP archive + `.sha256sum` verification
-- Every archive download uses `max_tls_version(TLS 1.2)` with IPv4-first `SafeDnsResolver` (NAT64 `64:ff9b::/96` compatible), enforces host/URL allowlists, verifies SHA-256 digests (preferring inline API `digest` and supporting PowerShell `Get-FileHash` manifests), checks PE x64 headers (`e_lfanew` + `PE\0\0`), guards against ZIP-slip path traversal and ZIP64, rejects multi-disk ZIPs, enforces `MAX_ZIP_ENTRIES = 10,000`, supports `CancellationToken` cancellation, and supports atomic install, update, rollback, repair, and uninstall.
+- Manages four Windows components from strict upstream GitHub repositories (`registry.rs`):
+  - **yt-dlp** (`yt-dlp/yt-dlp`) — Direct executable (`yt-dlp_arm64.exe` on ARM64, `yt-dlp.exe` on x64) + SHA2-256 verification file
+  - **FFmpeg & FFprobe** (`GyanD/codexffmpeg`) — ZIP archive + `.sha256` verification (x64; runs via emulation on Windows 11 ARM64)
+  - **aria2** (`aria2/aria2`) — ZIP archive + pinned SHA-256 digest (x64; runs via emulation on Windows 11 ARM64)
+  - **Deno** (`denoland/deno`) — ZIP archive (`deno-aarch64-pc-windows-msvc.zip` on ARM64, `deno-x86_64-pc-windows-msvc.zip` on x64) + `.sha256sum` verification
+- Every archive download uses `max_tls_version(TLS 1.2)` with IPv4-first `SafeDnsResolver` (NAT64 `64:ff9b::/96` compatible), enforces host/URL allowlists, verifies SHA-256 digests (preferring inline API `digest` and supporting PowerShell `Get-FileHash` manifests), checks PE headers (`e_lfanew` + `PE\0\0`, accepting `x64` on x64 and `ARM64`/`x64` on ARM64), guards against ZIP-slip path traversal and ZIP64, rejects multi-disk ZIPs, enforces `MAX_ZIP_ENTRIES = 10,000`, supports `CancellationToken` cancellation, and supports atomic install, update, rollback, repair, and uninstall.
 
 ---
 
@@ -77,4 +77,4 @@ Located in [`crates/mdm-engines/src/components/`](../crates/mdm-engines/src/comp
 Located in [`crates/mdm-engines/src/app_update.rs`](../crates/mdm-engines/src/app_update.rs):
 
 - Checks `https://api.github.com/repos/ggmask/mdm/releases/latest` using the same hardened GitHub HTTP client (`SafeDnsResolver` + `max_tls_version(TLS 1.2)`).
-- Selects standardized `mdm-installer-v*.exe` and `mdm-portable-v*.exe` release assets, streams downloads with cancellation and progress reporting, verifies optional GitHub SHA-256 `digest` and PE x64 headers, and atomically finalizes files before launching the installer or revealing the portable binary.
+- Selects architecture-matching `setup-{arch}-v*.exe` / `portable-{arch}-v*.exe` release assets (with legacy `mdm-installer-v*.exe` / `mdm-portable-v*.exe` fallback), streams downloads with cancellation and progress reporting, verifies optional GitHub SHA-256 `digest` and PE headers, and atomically finalizes files before launching the installer or revealing the portable binary.

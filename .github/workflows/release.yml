@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (e.g. v1.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Windows ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build portable binary and installer
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content "Cargo.toml" -Raw
+          $appVer = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { throw "Failed to read version from Cargo.toml" }
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+
+          cargo build --release -p mdm-app --target "${{ matrix.target }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $builtExe = "target\${{ matrix.target }}\release\mdm.exe"
+          $portableOut = "release-assets\portable-${{ matrix.arch }}-v$appVer.exe"
+          Copy-Item -Force $builtExe $portableOut
+
+          $isccCmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          $isccCandidates = @(
+              $(if ($isccCmd) { $isccCmd.Source }),
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe",
+              (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          $iscc = $isccCandidates | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found" }
+
+          $sourceExeAbs = (Resolve-Path $builtExe).Path
+          $outDirAbs = (Resolve-Path "release-assets").Path
+          & $iscc "/O$outDirAbs" "/DMyAppVersion=$appVer" "/DTargetArch=${{ matrix.arch }}" "/DSourceExe=$sourceExeAbs" "installer\mdm.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Get-ChildItem "release-assets" | Format-Table Name, Length
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdm-${{ matrix.arch }}
+          path: release-assets/*.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List downloaded assets
+        run: ls -lh dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.exe --clobber
+          else
+            gh release create "$TAG" dist/*.exe \
+              --title "Mask Download Manager $TAG" \
+              --generate-notes
+          fi

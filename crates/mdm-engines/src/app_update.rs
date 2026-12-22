@@ -89,10 +89,34 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
-/// Parses a GitHub Releases `/latest` JSON payload into [`AppUpdateInfo`].
+/// Returns `(is_x64, is_arm64)` based on common release asset filename suffixes.
+fn asset_arch_tags(lower: &str) -> (bool, bool) {
+    let is_arm64 = lower.contains("-arm64")
+        || lower.contains("_arm64")
+        || lower.contains("-aarch64")
+        || lower.contains("_aarch64");
+    let is_x64 = lower.contains("-x64")
+        || lower.contains("_x64")
+        || lower.contains("-x86_64")
+        || lower.contains("_x86_64")
+        || lower.contains("-amd64")
+        || lower.contains("_amd64");
+    (is_x64, is_arm64)
+}
+
+/// Parses a GitHub Releases `/latest` JSON payload into [`AppUpdateInfo`] for the current architecture.
 pub fn parse_app_release_json(
     current_version: &str,
     release_json: &serde_json::Value,
+) -> Result<AppUpdateInfo> {
+    parse_app_release_json_for_arch(current_version, release_json, cfg!(target_arch = "aarch64"))
+}
+
+/// Parses a GitHub Releases `/latest` JSON payload into [`AppUpdateInfo`] for an explicit target architecture.
+pub fn parse_app_release_json_for_arch(
+    current_version: &str,
+    release_json: &serde_json::Value,
+    prefer_arm64: bool,
 ) -> Result<AppUpdateInfo> {
     let tag_name = release_json
         .get("tag_name")
@@ -118,8 +142,8 @@ pub fn parse_app_release_json(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let mut installer_asset = None;
-    let mut portable_asset = None;
+    let mut best_installer: Option<(u8, AppUpdateAsset)> = None;
+    let mut best_portable: Option<(u8, AppUpdateAsset)> = None;
 
     if let Some(assets) = release_json.get("assets").and_then(|a| a.as_array()) {
         for item in assets {
@@ -137,6 +161,10 @@ pub fn parse_app_release_json(
                 .and_then(normalize_sha256);
 
             let lower = name.to_ascii_lowercase();
+            if !lower.ends_with(".exe") {
+                continue;
+            }
+            let (is_x64, is_arm64) = asset_arch_tags(&lower);
             let asset = AppUpdateAsset {
                 name: name.to_string(),
                 download_url: download_url.to_string(),
@@ -144,20 +172,72 @@ pub fn parse_app_release_json(
                 sha256,
             };
 
-            if lower.ends_with(".exe") {
-                if lower.starts_with("mdm-installer-") || lower.contains("setup") {
-                    if installer_asset.is_none() || lower.starts_with("mdm-installer-") {
-                        installer_asset = Some(asset);
+            if lower.starts_with("setup-")
+                || lower.starts_with("mdm-installer-")
+                || lower.contains("setup")
+            {
+                let score = if prefer_arm64 {
+                    if !is_arm64 {
+                        0
+                    } else if lower.starts_with("setup-arm64-") {
+                        4
+                    } else if lower.starts_with("mdm-installer-") {
+                        3
+                    } else if lower.starts_with("setup-") {
+                        2
+                    } else {
+                        1
                     }
-                } else if (lower.starts_with("mdm-portable-") || lower == "mdm.exe")
-                    && (portable_asset.is_none() || lower.starts_with("mdm-portable-"))
-                {
-                    portable_asset = Some(asset);
+                } else if is_arm64 {
+                    0
+                } else if lower.starts_with("setup-x64-") {
+                    4
+                } else if lower.starts_with("mdm-installer-") && is_x64 {
+                    3
+                } else if lower.starts_with("mdm-installer-") {
+                    2
+                } else {
+                    1
+                };
+                if score > best_installer.as_ref().map_or(0, |(s, _)| *s) {
+                    best_installer = Some((score, asset));
+                }
+            } else if lower.starts_with("portable-")
+                || lower.starts_with("mdm-portable-")
+                || lower == "mdm.exe"
+            {
+                let score = if prefer_arm64 {
+                    if !is_arm64 {
+                        0
+                    } else if lower.starts_with("portable-arm64-") {
+                        4
+                    } else if lower.starts_with("mdm-portable-") {
+                        3
+                    } else if lower.starts_with("portable-") {
+                        2
+                    } else {
+                        0
+                    }
+                } else if is_arm64 {
+                    0
+                } else if lower.starts_with("portable-x64-") {
+                    4
+                } else if lower.starts_with("mdm-portable-") && is_x64 {
+                    3
+                } else if lower.starts_with("mdm-portable-") {
+                    2
+                } else {
+                    1
+                };
+                if score > best_portable.as_ref().map_or(0, |(s, _)| *s) {
+                    best_portable = Some((score, asset));
                 }
             }
         }
     }
 
+    let installer_asset = best_installer.map(|(_, a)| a);
+    let portable_asset = best_portable.map(|(_, a)| a);
     let update_available = is_newer_version(current_version, &latest_version);
 
     Ok(AppUpdateInfo {
@@ -192,8 +272,9 @@ pub async fn check_for_app_update(current_version: &str) -> Result<AppUpdateInfo
     parse_app_release_json(current_version, &json)
 }
 
-/// Downloads a verified release executable (`mdm-installer-v*.exe` or `mdm-portable-v*.exe`)
-/// into `dest_dir`, verifying optional GitHub SHA-256 digest and PE x64 executable headers.
+/// Downloads a verified release executable (`setup-<arch>-v*.exe` or `portable-<arch>-v*.exe`,
+/// plus legacy `mdm-installer-v*.exe` / `mdm-portable-v*.exe`) into `dest_dir`, verifying
+/// optional GitHub SHA-256 digest and PE executable headers.
 pub async fn download_app_update_asset(
     asset: &AppUpdateAsset,
     dest_dir: &Path,
@@ -336,7 +417,7 @@ mod tests {
             ]
         });
 
-        let info = parse_app_release_json("1.0.1", &json).expect("parse release");
+        let info = parse_app_release_json_for_arch("1.0.1", &json, false).expect("parse release");
         assert!(info.update_available);
         assert_eq!(info.latest_version, "1.2.0");
         let inst = info.installer_asset.expect("installer asset");
@@ -348,7 +429,110 @@ mod tests {
     }
 
     #[test]
-    fn pe_header_verification_allows_x86_only_for_installers() {
+    fn release_json_selects_matching_architecture_assets() {
+        let json = serde_json::json!({
+            "tag_name": "v1.3.0",
+            "html_url": "https://github.com/ggmask/mdm/releases/tag/v1.3.0",
+            "assets": [
+                {
+                    "name": "setup-arm64-v1.3.0.exe",
+                    "browser_download_url": "https://github.com/ggmask/mdm/releases/download/v1.3.0/setup-arm64-v1.3.0.exe",
+                    "size": 101
+                },
+                {
+                    "name": "setup-x64-v1.3.0.exe",
+                    "browser_download_url": "https://github.com/ggmask/mdm/releases/download/v1.3.0/setup-x64-v1.3.0.exe",
+                    "size": 102
+                },
+                {
+                    "name": "portable-arm64-v1.3.0.exe",
+                    "browser_download_url": "https://github.com/ggmask/mdm/releases/download/v1.3.0/portable-arm64-v1.3.0.exe",
+                    "size": 201
+                },
+                {
+                    "name": "portable-x64-v1.3.0.exe",
+                    "browser_download_url": "https://github.com/ggmask/mdm/releases/download/v1.3.0/portable-x64-v1.3.0.exe",
+                    "size": 202
+                }
+            ]
+        });
+
+        let x64 = parse_app_release_json_for_arch("1.2.1", &json, false).expect("parse x64");
+        assert_eq!(
+            x64.installer_asset.as_ref().map(|a| a.name.as_str()),
+            Some("setup-x64-v1.3.0.exe")
+        );
+        assert_eq!(
+            x64.portable_asset.as_ref().map(|a| a.name.as_str()),
+            Some("portable-x64-v1.3.0.exe")
+        );
+
+        let arm64 = parse_app_release_json_for_arch("1.2.1", &json, true).expect("parse arm64");
+        assert_eq!(
+            arm64.installer_asset.as_ref().map(|a| a.name.as_str()),
+            Some("setup-arm64-v1.3.0.exe")
+        );
+        assert_eq!(
+            arm64.portable_asset.as_ref().map(|a| a.name.as_str()),
+            Some("portable-arm64-v1.3.0.exe")
+        );
+
+        // New naming scheme takes precedence over legacy names when both exist.
+        let mixed = serde_json::json!({
+            "tag_name": "v1.3.0",
+            "assets": [
+                {
+                    "name": "mdm-installer-v1.3.0-x64.exe",
+                    "browser_download_url": "https://github.com/ggmask/mdm/releases/download/v1.3.0/mdm-installer-v1.3.0-x64.exe",
+                    "size": 100
+                },
+                {
+                    "name": "setup-x64-v1.3.0.exe",
+                    "browser_download_url": "https://github.com/ggmask/mdm/releases/download/v1.3.0/setup-x64-v1.3.0.exe",
+                    "size": 102
+                },
+                {
+                    "name": "mdm-portable-v1.3.0-x64.exe",
+                    "browser_download_url": "https://github.com/ggmask/mdm/releases/download/v1.3.0/mdm-portable-v1.3.0-x64.exe",
+                    "size": 200
+                },
+                {
+                    "name": "portable-x64-v1.3.0.exe",
+                    "browser_download_url": "https://github.com/ggmask/mdm/releases/download/v1.3.0/portable-x64-v1.3.0.exe",
+                    "size": 202
+                }
+            ]
+        });
+        let mixed_x64 = parse_app_release_json_for_arch("1.2.1", &mixed, false).expect("mixed");
+        assert_eq!(
+            mixed_x64.installer_asset.as_ref().map(|a| a.name.as_str()),
+            Some("setup-x64-v1.3.0.exe")
+        );
+        assert_eq!(
+            mixed_x64.portable_asset.as_ref().map(|a| a.name.as_str()),
+            Some("portable-x64-v1.3.0.exe")
+        );
+
+        // Legacy x64-only release should not offer x64 binaries to native ARM64 builds.
+        let legacy = serde_json::json!({
+            "tag_name": "v1.2.1",
+            "assets": [
+                {
+                    "name": "mdm-installer-v1.2.1.exe",
+                    "browser_download_url": "https://github.com/ggmask/mdm/releases/download/v1.2.1/mdm-installer-v1.2.1.exe",
+                    "size": 100
+                }
+            ]
+        });
+        let arm_legacy = parse_app_release_json_for_arch("1.0.0", &legacy, true).expect("legacy");
+        assert!(arm_legacy.installer_asset.is_none());
+        assert!(arm_legacy.portable_asset.is_none());
+    }
+
+    #[test]
+    fn pe_header_verification_handles_x86_x64_and_arm64() {
+        use crate::components::verify::verify_pe_header_for_arch;
+
         let dir = std::env::temp_dir().join(format!("mdm-pe-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -362,19 +546,28 @@ mod tests {
             bytes
         };
 
-        let x86_path = dir.join("mdm-installer-v1.2.0.exe");
+        let x86_path = dir.join("setup-x64-v1.2.0.exe");
         std::fs::write(&x86_path, make_pe(0x014c)).unwrap();
-        assert!(verify_pe_header_windows(&x86_path, false).is_err());
-        assert!(verify_pe_header_windows(&x86_path, true).is_ok());
+        assert!(verify_pe_header_for_arch(&x86_path, false, false).is_err());
+        assert!(verify_pe_header_for_arch(&x86_path, true, false).is_ok());
+        assert!(verify_pe_header_for_arch(&x86_path, false, true).is_err());
+        assert!(verify_pe_header_for_arch(&x86_path, true, true).is_ok());
 
-        let x64_path = dir.join("mdm-portable-v1.2.0.exe");
+        let x64_path = dir.join("portable-x64-v1.2.0.exe");
         std::fs::write(&x64_path, make_pe(0x8664)).unwrap();
-        assert!(verify_pe_header_windows(&x64_path, false).is_ok());
-        assert!(verify_pe_header_windows(&x64_path, true).is_ok());
+        assert!(verify_pe_header_for_arch(&x64_path, false, false).is_ok());
+        assert!(verify_pe_header_for_arch(&x64_path, true, false).is_ok());
+        assert!(verify_pe_header_for_arch(&x64_path, false, true).is_ok());
 
-        let arm_path = dir.join("bad.exe");
+        let arm_path = dir.join("portable-arm64-v1.3.0.exe");
         std::fs::write(&arm_path, make_pe(0xaa64)).unwrap();
-        assert!(verify_pe_header_windows(&arm_path, true).is_err());
+        assert!(verify_pe_header_for_arch(&arm_path, true, false).is_err());
+        assert!(verify_pe_header_for_arch(&arm_path, false, true).is_ok());
+        assert!(verify_pe_header_for_arch(&arm_path, true, true).is_ok());
+
+        let ia64_path = dir.join("bad.exe");
+        std::fs::write(&ia64_path, make_pe(0x0200)).unwrap();
+        assert!(verify_pe_header_windows(&ia64_path, true).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

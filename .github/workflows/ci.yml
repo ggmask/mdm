@@ -8,8 +8,20 @@ on:
 
 jobs:
   check-and-test:
-    name: Windows x64 Build, Lint & Test
-    runs-on: windows-latest
+    name: Windows ${{ matrix.arch }} Build, Lint & Test
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            check_fmt: true
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            check_fmt: false
 
     steps:
       - uses: actions/checkout@v4
@@ -17,19 +29,23 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          targets: ${{ matrix.target }}
           components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
 
       - name: Check formatting
+        if: matrix.check_fmt
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --workspace --target ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release -p mdm-app
+        run: cargo build --release -p mdm-app --target ${{ matrix.target }}

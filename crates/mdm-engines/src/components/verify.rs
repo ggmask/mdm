@@ -142,14 +142,21 @@ pub fn parse_sha256_manifest(sums_text: &str, target_filename: &str) -> Option<S
     None
 }
 
-/// Verifies a Windows x64 executable begins with the `MZ` DOS header and valid `PE\0\0` NT signature.
+/// Verifies a Windows executable begins with the `MZ` DOS header and valid `PE\0\0` NT signature.
+/// On Windows ARM64, accepts both native ARM64 (`0xaa64`) and x64 (`0x8664`, emulated) binaries.
 pub fn verify_pe_header(path: &Path) -> Result<()> {
     verify_pe_header_windows(path, false)
 }
 
-/// Verifies a Windows PE executable header. When `allow_x86` is `true`, accepts both
-/// x86 (`0x014c`, used by Inno Setup installer stubs) and x64 (`0x8664`).
+/// Verifies a Windows PE executable header for the current target architecture.
+/// When `allow_x86` is `true`, also accepts x86 (`0x014c`, used by Inno Setup installer stubs).
+/// On `aarch64`, accepts both native ARM64 (`0xaa64`) and x64 (`0x8664`) binaries.
 pub fn verify_pe_header_windows(path: &Path, allow_x86: bool) -> Result<()> {
+    verify_pe_header_for_arch(path, allow_x86, cfg!(target_arch = "aarch64"))
+}
+
+/// Verifies a Windows PE executable header with explicit architecture allowances.
+pub fn verify_pe_header_for_arch(path: &Path, allow_x86: bool, allow_arm64: bool) -> Result<()> {
     let mut f = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
     let mut dos = [0_u8; 64];
     f.read_exact(&mut dos).with_context(|| {
@@ -183,9 +190,15 @@ pub fn verify_pe_header_windows(path: &Path, allow_x86: bool) -> Result<()> {
         );
     }
     let machine = u16::from_le_bytes([pe_hdr[4], pe_hdr[5]]);
-    let valid_machine = machine == 0x8664 || (allow_x86 && machine == 0x014c);
+    let valid_machine =
+        machine == 0x8664 || (allow_x86 && machine == 0x014c) || (allow_arm64 && machine == 0xaa64);
     if !valid_machine {
-        let expected = if allow_x86 { "x86/x64" } else { "x64" };
+        let expected = match (allow_x86, allow_arm64) {
+            (true, true) => "x86/x64/ARM64",
+            (false, true) => "x64/ARM64",
+            (true, false) => "x86/x64",
+            (false, false) => "x64",
+        };
         anyhow::bail!(
             "{} is not a Windows {expected} executable (machine {machine:#06x})",
             path.display()

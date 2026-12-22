@@ -12,15 +12,29 @@ fn find_rc_exe() -> Option<PathBuf> {
         }
     }
 
+    let host_subdirs: &[&str] = match env::consts::ARCH {
+        "aarch64" => &["arm64", "x64", "x86"],
+        "x86" => &["x86"],
+        _ => &["x64", "x86", "arm64"],
+    };
+
     let kits_bin = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
     let mut versions: Vec<PathBuf> = std::fs::read_dir(kits_bin)
         .ok()?
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| p.join("x64").join("rc.exe").is_file())
+        .filter(|p| {
+            host_subdirs
+                .iter()
+                .any(|sub| p.join(sub).join("rc.exe").is_file())
+        })
         .collect();
     versions.sort();
-    versions.pop().map(|p| p.join("x64").join("rc.exe"))
+    let latest = versions.pop()?;
+    host_subdirs
+        .iter()
+        .map(|sub| latest.join(sub).join("rc.exe"))
+        .find(|p| p.is_file())
 }
 
 fn main() {

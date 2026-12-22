@@ -482,3 +482,80 @@ Path      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip
         mdm_engines::components::verify::parse_sha256_manifest(manifest, "other.zip").is_none()
     );
 }
+
+#[test]
+fn component_registry_selects_native_arm64_when_available() {
+    let ytdlp_release = serde_json::json!({
+        "tag_name": "2026.12.01",
+        "assets": [
+            {
+                "name": "yt-dlp.exe",
+                "browser_download_url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.01/yt-dlp.exe"
+            },
+            {
+                "name": "yt-dlp_arm64.exe",
+                "browser_download_url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.01/yt-dlp_arm64.exe"
+            }
+        ]
+    });
+    let x64_yt = mdm_engines::components::registry::select_release_asset_for_arch(
+        ManagedEngineKind::YtDlp,
+        &ytdlp_release,
+        false,
+    )
+    .expect("yt-dlp x64");
+    assert_eq!(x64_yt.asset_name, "yt-dlp.exe");
+    let arm_yt = mdm_engines::components::registry::select_release_asset_for_arch(
+        ManagedEngineKind::YtDlp,
+        &ytdlp_release,
+        true,
+    )
+    .expect("yt-dlp arm64");
+    assert_eq!(arm_yt.asset_name, "yt-dlp_arm64.exe");
+
+    let deno_release = serde_json::json!({
+        "tag_name": "v2.3.1",
+        "assets": [
+            {
+                "name": "deno-x86_64-pc-windows-msvc.zip",
+                "browser_download_url": "https://github.com/denoland/deno/releases/download/v2.3.1/deno-x86_64-pc-windows-msvc.zip"
+            },
+            {
+                "name": "deno-aarch64-pc-windows-msvc.zip",
+                "browser_download_url": "https://github.com/denoland/deno/releases/download/v2.3.1/deno-aarch64-pc-windows-msvc.zip"
+            }
+        ]
+    });
+    let x64_deno = mdm_engines::components::registry::select_release_asset_for_arch(
+        ManagedEngineKind::Deno,
+        &deno_release,
+        false,
+    )
+    .expect("deno x64");
+    assert_eq!(x64_deno.asset_name, "deno-x86_64-pc-windows-msvc.zip");
+    let arm_deno = mdm_engines::components::registry::select_release_asset_for_arch(
+        ManagedEngineKind::Deno,
+        &deno_release,
+        true,
+    )
+    .expect("deno arm64");
+    assert_eq!(arm_deno.asset_name, "deno-aarch64-pc-windows-msvc.zip");
+
+    // aria2 falls back to win-64bit on ARM64 because upstream has no Windows ARM64 asset.
+    let aria2_release = serde_json::json!({
+        "tag_name": "release-1.37.0",
+        "assets": [
+            {
+                "name": "aria2-1.37.0-win-64bit-build1.zip",
+                "browser_download_url": "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip"
+            }
+        ]
+    });
+    let arm_aria2 = mdm_engines::components::registry::select_release_asset_for_arch(
+        ManagedEngineKind::Aria2,
+        &aria2_release,
+        true,
+    )
+    .expect("aria2 arm64 fallback");
+    assert_eq!(arm_aria2.asset_name, "aria2-1.37.0-win-64bit-build1.zip");
+}

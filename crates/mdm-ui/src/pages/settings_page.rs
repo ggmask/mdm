@@ -2148,15 +2148,19 @@ pub fn render_settings_page(
                                             &format!("v{current_ver}"),
                                             palette.accent,
                                         );
-                                        status_badge(
-                                            ui,
-                                            if is_installed {
-                                                "Windows x64 · Installed"
-                                            } else {
-                                                "Windows x64 · Portable"
-                                            },
-                                            palette.info,
-                                        );
+                                        let arch_label = if cfg!(target_arch = "aarch64") {
+                                            "ARM64"
+                                        } else if cfg!(target_arch = "x86_64") {
+                                            "x64"
+                                        } else {
+                                            std::env::consts::ARCH
+                                        };
+                                        let platform_badge = if is_installed {
+                                            format!("Windows {arch_label} · Installed")
+                                        } else {
+                                            format!("Windows {arch_label} · Portable")
+                                        };
+                                        status_badge(ui, &platform_badge, palette.info);
                                     });
                                     ui.label(
                                         RichText::new(

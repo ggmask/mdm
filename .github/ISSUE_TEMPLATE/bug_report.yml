@@ -7,8 +7,8 @@ body:
     id: version
     attributes:
       label: MDM Version
-      description: Found in Settings -> About (e.g. 1.2.1)
-      placeholder: "1.2.1"
+      description: Found in Settings -> About (e.g. 1.3.0)
+      placeholder: "1.3.0"
     validations:
       required: true
   - type: input
@@ -23,8 +23,8 @@ body:
     attributes:
       label: Installation Type
       options:
-        - Installer (mdm-installer-v*.exe)
-        - Portable (mdm-portable-v*.exe)
+        - Installer (setup-x64-v*.exe / setup-arm64-v*.exe)
+        - Portable (portable-x64-v*.exe / portable-arm64-v*.exe)
         - Built from source
     validations:
       required: true

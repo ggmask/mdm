@@ -4,10 +4,10 @@ A fast, lightweight, native Windows desktop download manager written in Rust usi
 
 [![Latest Release](https://img.shields.io/github/v/release/ggmask/mdm)](https://github.com/ggmask/mdm/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-blue.svg)](#prerequisites)
+[![Platform: Windows x64 | ARM64](https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20ARM64-blue.svg)](#prerequisites)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ggmask-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ggmask)
 
-> **Download:** Grab the latest installer (`mdm-installer-v*.exe`) or portable binary (`mdm-portable-v*.exe`) from [GitHub Releases](https://github.com/ggmask/mdm/releases/latest).
+> **Download:** Grab the latest installer (`setup-x64-v*.exe` / `setup-arm64-v*.exe`) or portable binary (`portable-x64-v*.exe` / `portable-arm64-v*.exe`) from [GitHub Releases](https://github.com/ggmask/mdm/releases/latest).
 
 ---
 
@@ -55,7 +55,7 @@ A fast, lightweight, native Windows desktop download manager written in Rust usi
 ### Security & Hardening
 - **SSRF & DNS-Rebinding Guard**: `SafeDnsResolver` validates resolved IPs (including RFC 6052 NAT64 `64:ff9b::/96` unwrapping with IPv4-first ordering) to block loopback, private, link-local, and cloud-metadata endpoints (`metadata.google.internal`, `metadata.goog`, `instance-data`), and strips `Authorization`/`Cookie` headers across cross-origin redirects.
 - **Windows DPAPI Encryption**: Encrypts stored HTTP passwords, auth headers, cookies, and proxy credentials (`dpapi:v2:` with entropy and legacy `dpapi:v1:` read fallback) at rest and redacts secrets from logs and backup bundles.
-- **Verified Component & App Updates**: Downloads third-party engines and app updates only over HTTPS from allowlisted official GitHub hosts with `max_tls_version(TLS 1.2)` (for NAT64 IPv6 compatibility), SHA-256 verification, ZIP-slip / ZIP64 checks, entry caps, and PE x64 header validation.
+- **Verified Component & App Updates**: Downloads third-party engines and app updates only over HTTPS from allowlisted official GitHub hosts with `max_tls_version(TLS 1.2)` (for NAT64 IPv6 compatibility), SHA-256 verification, ZIP-slip / ZIP64 checks, entry caps, and architecture-aware PE header validation (x64 and ARM64).
 
 ---
 
@@ -74,9 +74,9 @@ A fast, lightweight, native Windows desktop download manager written in Rust usi
 
 ## Prerequisites
 
-- **OS**: Windows 10 / Windows 11 (x64)
-- **Rust**: Stable toolchain supporting **Rust Edition 2024** (`rustc 1.88+`, target `x86_64-pc-windows-msvc`)
-- **C++ Build Tools**: Visual Studio Build Tools (MSVC x64 C++ linker) + Windows 10/11 SDK
+- **OS**: Windows 10 / Windows 11 (x64 or ARM64)
+- **Rust**: Stable toolchain supporting **Rust Edition 2024** (`rustc 1.88+`, targets `x86_64-pc-windows-msvc` and/or `aarch64-pc-windows-msvc`)
+- **C++ Build Tools**: Visual Studio Build Tools (MSVC x64 and/or ARM64/ARM64EC C++ build tools) + Windows 10/11 SDK
 - **Managed Engines** *(optional at build time; installable inside the app via **Settings → Components**)*:
   - `yt-dlp.exe`, `ffmpeg.exe` / `ffprobe.exe`, `aria2c.exe`, `deno.exe`
 - **Installer Packaging** *(optional)*: [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`ISCC.exe`) to compile [`installer/mdm.iss`](installer/mdm.iss)
@@ -162,10 +162,16 @@ cargo test -p mdm-database --test database_tests
 # Run tests via the helper script
 .\scripts\build.ps1
 
-# Run tests + build release binary (target\release\mdm.exe & mdm-portable-v1.2.1.exe)
+# Run tests + build release binary (outputs portable-x64-v1.3.0.exe)
 .\scripts\build.ps1 -Release
 
-# Run tests + release build + compile Inno Setup installer (target\installer\mdm-installer-v1.2.1.exe)
+# Build ARM64 release + installer (outputs portable-arm64-v1.3.0.exe & setup-arm64-v1.3.0.exe)
+.\scripts\build.ps1 -Arch arm64 -Release -Installer
+
+# Build both x64 and ARM64 release binaries + installers
+.\scripts\build.ps1 -Arch both -Release -Installer
+
+# Run tests + x64 release build + compile Inno Setup installer (target\installer\setup-x64-v1.3.0.exe)
 .\scripts\build.ps1 -Release -Installer
 
 # Manually compile the Inno Setup installer after a release build
