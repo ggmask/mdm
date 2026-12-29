@@ -4,6 +4,7 @@ pub mod events;
 pub mod queue;
 pub mod schedule;
 pub mod settings;
+pub mod stats;
 pub mod torrent;
 pub mod video;
 
@@ -13,6 +14,7 @@ pub use events::*;
 pub use queue::*;
 pub use schedule::*;
 pub use settings::*;
+pub use stats::*;
 pub use torrent::*;
 pub use video::*;
 

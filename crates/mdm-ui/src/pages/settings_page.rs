@@ -1040,6 +1040,91 @@ pub fn render_settings_page(
                                 "Group playlist items inside a named directory",
                                 &mut s.video.organize_playlists_in_folders,
                             );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Number playlist videos",
+                                "Prefix playlist filenames with 01 - , 02 - , ...",
+                                &mut s.video.number_playlist_videos,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Auto-remux finished video to MP4",
+                                "Stream-copy .ts/.mkv into .mp4 without re-encoding",
+                                &mut s.video.remux_to_mp4,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Save sidecar subtitles (.srt)",
+                                "Keep subtitles as standalone .srt files next to the video",
+                                &mut s.video.write_subtitles_file,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Allow auto-generated captions",
+                                "Fallback to automatic captions when manual subs are missing",
+                                &mut s.video.auto_subtitles,
+                            );
+                            setting_row(
+                                ui,
+                                palette,
+                                "SponsorBlock",
+                                Some("Mark sponsor segments as chapters or remove them"),
+                                |ui| {
+                                    egui::ComboBox::from_id_salt("video_sponsorblock")
+                                        .selected_text(s.video.sponsorblock.label())
+                                        .show_ui(ui, |ui| {
+                                            for mode in [
+                                                mdm_models::SponsorBlockMode::Off,
+                                                mdm_models::SponsorBlockMode::Mark,
+                                                mdm_models::SponsorBlockMode::Remove,
+                                            ] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut s.video.sponsorblock,
+                                                        mode,
+                                                        mode.label(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    state.dirty = true;
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+                            setting_row(
+                                ui,
+                                palette,
+                                "Preferred video codec",
+                                Some("Select codec preference when multiple formats exist"),
+                                |ui| {
+                                    egui::ComboBox::from_id_salt("video_codec_pref")
+                                        .selected_text(s.video.preferred_codec.label())
+                                        .show_ui(ui, |ui| {
+                                            for codec in [
+                                                mdm_models::PreferredVideoCodec::Auto,
+                                                mdm_models::PreferredVideoCodec::H264,
+                                                mdm_models::PreferredVideoCodec::Vp9,
+                                                mdm_models::PreferredVideoCodec::Av1,
+                                            ] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut s.video.preferred_codec,
+                                                        codec,
+                                                        codec.label(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    state.dirty = true;
+                                                }
+                                            }
+                                        });
+                                },
+                            );
                         },
                     );
                 }
@@ -1141,6 +1226,13 @@ pub fn render_settings_page(
                                     },
                                 );
                             }
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Flat multi-file torrents",
+                                "Save multi-file torrents directly into destination without wrapper folder",
+                                &mut s.torrent.no_wrapper_folder,
+                            );
                         },
                     );
                 }
@@ -1793,8 +1885,190 @@ pub fn render_settings_page(
                                 ui,
                                 palette,
                                 "Allow FTP links",
-                                "Permit ftp:// downloads alongside HTTP and HTTPS",
+                                "Native pure-Rust passive FTP (PASV/EPSV, SIZE, MDTM, REST resume)",
                                 &mut s.advanced.ftp_enabled,
+                            );
+                            setting_row(
+                                ui,
+                                palette,
+                                "HTTP protocol mode",
+                                Some("HTTP/1.1 gives separate TCP congestion windows per segment"),
+                                |ui| {
+                                    egui::ComboBox::from_id_salt("http_version_mode")
+                                        .selected_text(s.downloads.http_version.label())
+                                        .show_ui(ui, |ui| {
+                                            for mode in [
+                                                mdm_models::HttpVersionMode::Http1PerWorker,
+                                                mdm_models::HttpVersionMode::AutoHttp2,
+                                            ] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut s.downloads.http_version,
+                                                        mode,
+                                                        mode.label(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    state.dirty = true;
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+                            setting_row(
+                                ui,
+                                palette,
+                                "Max connections per host",
+                                Some("0 = unlimited (adaptive HostLimits still protects against 429/503)"),
+                                |ui| {
+                                    state.dirty |= ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut s.downloads.max_connections_per_host,
+                                            )
+                                            .range(0..=32),
+                                        )
+                                        .changed();
+                                },
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Windows Mark of the Web",
+                                "Write Zone.Identifier ADS so SmartScreen protects downloaded files",
+                                &mut s.downloads.mark_of_the_web,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Preserve server timestamp",
+                                "Apply HTTP Last-Modified / FTP MDTM date to completed files",
+                                &mut s.downloads.use_server_timestamp,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Auto-open finished files (safe types)",
+                                "Executables, scripts, installers & disk images are always blocked",
+                                &mut s.downloads.open_when_finished,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Completion sound",
+                                "Play a subtle system chime when a download completes",
+                                &mut s.sounds.on_complete,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Post-download antivirus scan",
+                                "Automatically scan finished files (Windows Defender / ClamAV / Custom)",
+                                &mut s.antivirus.enabled,
+                            );
+                            if s.antivirus.enabled {
+                                setting_row(ui, palette, "Scanner", None, |ui| {
+                                    egui::ComboBox::from_id_salt("av_scanner_kind")
+                                        .selected_text(s.antivirus.kind.label())
+                                        .show_ui(ui, |ui| {
+                                            for kind in [
+                                                mdm_models::AntivirusKind::Auto,
+                                                mdm_models::AntivirusKind::Defender,
+                                                mdm_models::AntivirusKind::ClamAv,
+                                                mdm_models::AntivirusKind::Custom,
+                                            ] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut s.antivirus.kind,
+                                                        kind,
+                                                        kind.label(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    state.dirty = true;
+                                                }
+                                            }
+                                        });
+                                });
+                            }
+                            ui.add_space(6.0);
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Enable local IPC API (127.0.0.1)",
+                                "Allows CLI scripts (`mdm add|list|...`) via 256-bit Bearer token",
+                                &mut s.automation.ipc_enabled,
+                            );
+                            state.dirty |= toggle_row(
+                                ui,
+                                palette,
+                                "Enable AI Agent MCP Server",
+                                "Allows AI agents via `mdm --mcp` (13 stdio JSON-RPC tools)",
+                                &mut s.automation.mcp_enabled,
+                            );
+                            if s.automation.ipc_enabled || s.automation.mcp_enabled {
+                                let ipc_info = mdm_core::ipc::read_ipc_info(&s.advanced.data_dir);
+                                setting_row(
+                                    ui,
+                                    palette,
+                                    "Browser Extension / IPC Endpoint",
+                                    Some("Paste Port & Token into mdm-browser-extension Options"),
+                                    |ui| {
+                                        if let Some(info) = ipc_info {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("127.0.0.1:{}", info.port))
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(palette.accent),
+                                                );
+                                                if secondary_icon_button(
+                                                    ui,
+                                                    palette,
+                                                    IconName::Copy,
+                                                    "Copy Port",
+                                                )
+                                                .clicked()
+                                                {
+                                                    ui.ctx().copy_text(info.port.to_string());
+                                                }
+                                                if secondary_icon_button(
+                                                    ui,
+                                                    palette,
+                                                    IconName::Copy,
+                                                    "Copy Token",
+                                                )
+                                                .clicked()
+                                                {
+                                                    ui.ctx().copy_text(info.token);
+                                                }
+                                            });
+                                        } else {
+                                            ui.label(
+                                                RichText::new("Restart MDM to activate IPC endpoint")
+                                                    .size(11.0)
+                                                    .color(palette.text_muted),
+                                            );
+                                        }
+                                    },
+                                );
+                            }
+                            setting_row(
+                                ui,
+                                palette,
+                                "Hugging Face endpoint",
+                                Some("Optional mirror URL (e.g. https://hf-mirror.com)"),
+                                |ui| {
+                                    state.dirty |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut s.hugging_face.endpoint,
+                                            )
+                                            .desired_width(240.0)
+                                            .hint_text("https://huggingface.co"),
+                                        )
+                                        .changed();
+                                },
                             );
                             state.dirty |= toggle_row(
                                 ui,

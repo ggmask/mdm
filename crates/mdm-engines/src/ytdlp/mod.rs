@@ -408,6 +408,9 @@ async fn run_ytdlp_process(
         if meta.embed_subtitles && !meta.audio_only {
             cmd.arg("--embed-subs");
         }
+        if meta.external_subtitles {
+            cmd.arg("--convert-subs").arg("srt");
+        }
     }
     if meta.embed_thumbnail {
         cmd.arg("--embed-thumbnail");
@@ -417,6 +420,32 @@ async fn run_ytdlp_process(
     }
     if meta.embed_chapters {
         cmd.arg("--embed-chapters");
+    }
+    match meta.sponsorblock {
+        mdm_models::SponsorBlockMode::Off => {}
+        mdm_models::SponsorBlockMode::Mark => {
+            cmd.arg("--sponsorblock-mark").arg("all");
+        }
+        mdm_models::SponsorBlockMode::Remove => {
+            cmd.arg("--sponsorblock-remove").arg("all");
+        }
+    }
+    if !meta.audio_only
+        && let Some(codec_tok) = meta.preferred_codec.ytdlp_token()
+    {
+        cmd.arg("-S").arg(format!("vcodec:{codec_tok}"));
+    }
+    if meta.remux_to_mp4 && !meta.audio_only {
+        cmd.arg("--remux-video").arg("mp4");
+    }
+    if let (Some(start), Some(end)) = (
+        meta.section_start
+            .as_deref()
+            .filter(|s| !s.trim().is_empty()),
+        meta.section_end.as_deref().filter(|s| !s.trim().is_empty()),
+    ) {
+        cmd.arg("--download-sections")
+            .arg(format!("*{}-{}", start.trim(), end.trim()));
     }
     let url_is_playlist = meta.playlist_index.is_none() && is_explicit_playlist_url(&task.url);
     let is_multi_playlist = meta

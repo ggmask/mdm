@@ -73,6 +73,16 @@ pub struct QueueConfig {
     pub general_state: QueueRunState,
     pub video_state: QueueRunState,
     pub torrent_state: QueueRunState,
+    #[serde(default)]
+    pub general_speed_limit_bps: Option<u64>,
+    #[serde(default)]
+    pub video_speed_limit_bps: Option<u64>,
+    #[serde(default)]
+    pub torrent_speed_limit_bps: Option<u64>,
+    #[serde(default)]
+    pub post_queue_action: crate::settings::PostQueueAction,
+    #[serde(default)]
+    pub post_queue_command: Option<String>,
 }
 
 impl Default for QueueConfig {
@@ -86,6 +96,11 @@ impl Default for QueueConfig {
             general_state: QueueRunState::Running,
             video_state: QueueRunState::Running,
             torrent_state: QueueRunState::Running,
+            general_speed_limit_bps: None,
+            video_speed_limit_bps: None,
+            torrent_speed_limit_bps: None,
+            post_queue_action: crate::settings::PostQueueAction::None,
+            post_queue_command: None,
         }
     }
 }

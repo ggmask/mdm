@@ -3,6 +3,7 @@ pub mod downloads_list;
 pub mod queue_page;
 pub mod scheduler_page;
 pub mod settings_page;
+pub mod tools_page;
 pub mod torrents_page;
 
 use egui::TextureHandle;
@@ -29,6 +30,7 @@ pub enum NavPage {
     Scheduler,
     Completed,
     Failed,
+    Tools,
     Settings,
 }
 
@@ -44,6 +46,7 @@ impl NavPage {
             Self::Scheduler,
             Self::Completed,
             Self::Failed,
+            Self::Tools,
             Self::Settings,
         ]
     }
@@ -59,6 +62,7 @@ impl NavPage {
             Self::Scheduler => "Scheduler",
             Self::Completed => "Completed",
             Self::Failed => "Failed",
+            Self::Tools => "Tools",
             Self::Settings => "Settings",
         }
     }
@@ -74,6 +78,7 @@ impl NavPage {
             Self::Scheduler => IconName::CalendarClock,
             Self::Completed => IconName::CircleCheck,
             Self::Failed => IconName::CircleX,
+            Self::Tools => IconName::ListFilter,
             Self::Settings => IconName::Settings,
         }
     }

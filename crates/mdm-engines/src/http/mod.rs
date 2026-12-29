@@ -1,3 +1,8 @@
+pub mod hostlimits;
+pub mod work_steal;
+pub use hostlimits::HostLimits;
+pub use work_steal::WorkStealTable;
+
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -30,7 +35,7 @@ use crate::throttle::BandwidthLimiter;
 use crate::traits::{DownloadEngine, EngineCapabilities, EngineUpdate, EngineUpdateTx};
 
 const MIN_SEGMENT_SIZE: u64 = 256 * 1024; // 256 KiB
-const WRITE_BUFFER_BYTES: usize = 128 * 1024; // 128 KiB positional write batching
+const WRITE_BUFFER_BYTES: usize = 512 * 1024; // 512 KiB positional write batching
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ClientCacheKey {
@@ -38,6 +43,7 @@ struct ClientCacheKey {
     read_timeout_secs: u64,
     verify_tls: bool,
     allow_local_targets: bool,
+    http1_only: bool,
     proxy_url: Option<String>,
     proxy_username: Option<String>,
     proxy_password: Option<String>,
@@ -48,6 +54,7 @@ impl ClientCacheKey {
         let task_proxy = meta.proxy_url.as_deref().filter(|s| !s.trim().is_empty());
         let global_proxy = cfg.proxy_url.as_deref().filter(|s| !s.trim().is_empty());
         let using_global_proxy = task_proxy.is_none() && global_proxy.is_some();
+        let eff_http = meta.http_version.unwrap_or(cfg.http_version);
         Self {
             connect_timeout_secs: meta
                 .connect_timeout_secs
@@ -55,6 +62,7 @@ impl ClientCacheKey {
             read_timeout_secs: meta.read_timeout_secs.unwrap_or(cfg.read_timeout_secs),
             verify_tls: cfg.verify_tls,
             allow_local_targets: cfg.allow_local_targets,
+            http1_only: eff_http == mdm_models::HttpVersionMode::Http1PerWorker,
             proxy_url: task_proxy.or(global_proxy).map(|s| s.trim().to_string()),
             proxy_username: if using_global_proxy {
                 cfg.proxy_username.clone()
@@ -112,6 +120,10 @@ pub struct HttpEngineConfig {
     pub verify_tls: bool,
     pub allow_ftp: bool,
     pub allow_local_targets: bool,
+    pub http_version: mdm_models::HttpVersionMode,
+    pub mark_of_the_web: bool,
+    pub use_server_timestamp: bool,
+    pub max_connections_per_host: u32,
 }
 
 impl Default for HttpEngineConfig {
@@ -127,6 +139,10 @@ impl Default for HttpEngineConfig {
             verify_tls: true,
             allow_ftp: true,
             allow_local_targets: false,
+            http_version: mdm_models::HttpVersionMode::Http1PerWorker,
+            mark_of_the_web: true,
+            use_server_timestamp: false,
+            max_connections_per_host: 0,
         }
     }
 }
@@ -161,6 +177,7 @@ pub struct HttpEngine {
     global_limiter: BandwidthLimiter,
     active: Arc<Mutex<HashMap<DownloadId, Arc<Mutex<ActiveHandle>>>>>,
     client_cache: ClientCache,
+    host_limits: HostLimits,
 }
 
 impl HttpEngine {
@@ -171,7 +188,12 @@ impl HttpEngine {
             global_limiter,
             active: Arc::new(Mutex::new(HashMap::new())),
             client_cache: Arc::new(RwLock::new(None)),
+            host_limits: HostLimits::new(),
         }
+    }
+
+    pub fn host_limits(&self) -> HostLimits {
+        self.host_limits.clone()
     }
 
     pub async fn update_config(&self, config: HttpEngineConfig) {
@@ -281,8 +303,43 @@ impl HttpEngine {
         let global_limiter = self.global_limiter.clone();
         let active_map = self.active.clone();
         let client_cache = self.client_cache.clone();
+        let host_limits = self.host_limits.clone();
+        let is_ftp = task.url.trim().to_ascii_lowercase().starts_with("ftp://");
 
         tokio::spawn(async move {
+            if is_ftp {
+                let cfg = config_lock.read().await.clone();
+                let res = crate::ftp::execute_ftp_download(
+                    task,
+                    tx.clone(),
+                    cancel_token.clone(),
+                    cfg.allow_local_targets,
+                    global_limiter,
+                    task_limiter,
+                    cfg.mark_of_the_web,
+                    cfg.use_server_timestamp,
+                )
+                .await;
+                let mode = handle.lock().await.mode;
+                active_map.lock().await.remove(&task_id);
+                if cancel_token.is_cancelled() {
+                    match mode {
+                        CancelMode::Pause => {
+                            let _ = tx.send(EngineUpdate::StateChanged {
+                                task_id,
+                                state: DownloadState::Paused,
+                            });
+                        }
+                        CancelMode::Cancel => {
+                            let _ = tx.send(EngineUpdate::Cancelled { task_id });
+                        }
+                    }
+                } else if let Err(error) = res {
+                    let _ = tx.send(EngineUpdate::Failed { task_id, error });
+                }
+                return;
+            }
+
             let result = execute_http_download(
                 task,
                 is_resume,
@@ -293,6 +350,7 @@ impl HttpEngine {
                 cancel_token.clone(),
                 handle.clone(),
                 client_cache,
+                host_limits,
                 tx.clone(),
             )
             .await;
@@ -427,6 +485,7 @@ async fn execute_http_download(
     cancel_token: CancellationToken,
     handle: Arc<Mutex<ActiveHandle>>,
     client_cache: ClientCache,
+    host_limits: HostLimits,
     tx: EngineUpdateTx,
 ) -> Result<RunOutcome, StructuredError> {
     let cfg = config_lock.read().await.clone();
@@ -508,7 +567,17 @@ async fn execute_http_download(
     });
 
     // Determine segment plan (honor existing multi-segment resume even if user lowered `connections`).
-    let requested_conns = task.connections.clamp(1, 32);
+    let host_key = url::Url::parse(&probe.final_url)
+        .ok()
+        .and_then(|u| u.host_str().map(String::from))
+        .unwrap_or_default();
+    let requested_conns = host_limits
+        .effective_limit(
+            &host_key,
+            task.connections.clamp(1, 32),
+            cfg.max_connections_per_host,
+        )
+        .clamp(1, 32);
     let can_multi = probe.accept_ranges
         && probe
             .total_size
@@ -565,13 +634,20 @@ async fn execute_http_download(
         segments.iter().map(|s| s.downloaded_bytes).sum(),
     ));
 
-    let seg_progress: Vec<Arc<AtomicU64>> = segments
-        .iter()
-        .map(|s| Arc::new(AtomicU64::new(s.downloaded_bytes)))
-        .collect();
+    let work_table = WorkStealTable::new(
+        segments
+            .iter()
+            .map(|s| (s.start_byte, s.end_byte, s.downloaded_bytes))
+            .collect(),
+    );
     let seg_states: Arc<Mutex<Vec<DownloadSegment>>> = Arc::new(Mutex::new(segments.clone()));
 
     let active_connections = if can_multi { segments.len() as u16 } else { 1 };
+    let live_worker_count = Arc::new(AtomicU64::new(if can_multi {
+        segments.len() as u64
+    } else {
+        1
+    }));
 
     // Progress reporter task.
     let reporter_cancel = CancellationToken::new();
@@ -579,11 +655,12 @@ async fn execute_http_download(
         let task_id = task.id.clone();
         let total_size = probe.total_size;
         let total_downloaded = total_downloaded.clone();
-        let seg_progress = seg_progress.clone();
+        let work_table = work_table.clone();
         let seg_states = seg_states.clone();
         let tx = tx.clone();
         let db = db.clone();
         let rep_cancel = reporter_cancel.clone();
+        let live_worker_count = live_worker_count.clone();
         tokio::spawn(async move {
             let mut last_bytes = total_downloaded.load(Ordering::Relaxed);
             let mut last_tick = Instant::now();
@@ -620,18 +697,14 @@ async fn execute_http_download(
                     upload_speed_bps: 0,
                     uploaded_size: 0,
                     eta_seconds,
-                    connections: active_connections,
+                    connections: live_worker_count.load(Ordering::Relaxed).max(1) as u16,
                 });
 
                 if tick_count.is_multiple_of(3)
                     || now.duration_since(last_db_flush) >= Duration::from_secs(2)
                 {
                     let mut snapshot = seg_states.lock().await;
-                    for (idx, seg) in snapshot.iter_mut().enumerate() {
-                        if let Some(atom) = seg_progress.get(idx) {
-                            seg.downloaded_bytes = atom.load(Ordering::Relaxed);
-                        }
-                    }
+                    work_table.sync_to_segments(&mut snapshot, &task_id, false);
                     let cloned = snapshot.clone();
                     drop(snapshot);
                     let _ = tx.send(EngineUpdate::SegmentsUpdated {
@@ -639,7 +712,7 @@ async fn execute_http_download(
                         segments: cloned.clone(),
                     });
                     if now.duration_since(last_db_flush) >= Duration::from_secs(2) {
-                        let _ = db.update_segment_progress(&task_id, &cloned);
+                        let _ = db.replace_segments(&task_id, &cloned);
                         last_db_flush = now;
                     }
                 }
@@ -647,7 +720,7 @@ async fn execute_http_download(
         })
     };
 
-    // Execute segmented download OR single-connection fallback.
+    // Execute segmented download (with live midpoint work-stealing) OR single-connection fallback.
     let download_res = if can_multi {
         let mut join_set = tokio::task::JoinSet::new();
         let fallback_trigger = CancellationToken::new();
@@ -656,14 +729,18 @@ async fn execute_http_download(
             if seg.downloaded_bytes >= seg.total_bytes() {
                 continue;
             }
+            let Some(initial_dyn) = work_table.get(idx) else {
+                continue;
+            };
             let client = client.clone();
             let url = probe.final_url.clone();
             let headers = headers.clone();
             let shared_file = shared_file.clone();
             let partial_path = partial_path.clone();
             let total_downloaded = total_downloaded.clone();
-            let seg_atom = seg_progress[idx].clone();
+            let work_table = work_table.clone();
             let seg_states = seg_states.clone();
+            let task_id_w = task.id.clone();
             let global_limiter = global_limiter.clone();
             let task_limiter = task_limiter.clone();
             let cancel = cancel_token.clone();
@@ -671,28 +748,55 @@ async fn execute_http_download(
             let max_retries = task.max_retries.max(cfg.default_max_retries);
             let etag = meta.etag.clone();
             let allow_local = cfg.allow_local_targets;
+            let host_limits = host_limits.clone();
+            let host_key = host_key.clone();
+            let live_worker_count = live_worker_count.clone();
 
             join_set.spawn(async move {
-                download_segment_with_retries(
-                    idx,
-                    seg,
-                    &client,
-                    &url,
-                    &headers,
-                    etag.as_deref(),
-                    shared_file,
-                    &partial_path,
-                    total_downloaded,
-                    seg_atom,
-                    seg_states,
-                    global_limiter,
-                    task_limiter,
-                    cancel,
-                    fallback,
-                    max_retries,
-                    allow_local,
-                )
-                .await
+                let mut cur_dyn = initial_dyn;
+                loop {
+                    let res = download_segment_with_retries(
+                        cur_dyn.clone(),
+                        &client,
+                        &url,
+                        &headers,
+                        etag.as_deref(),
+                        shared_file.clone(),
+                        &partial_path,
+                        total_downloaded.clone(),
+                        seg_states.clone(),
+                        global_limiter.clone(),
+                        task_limiter.clone(),
+                        cancel.clone(),
+                        fallback.clone(),
+                        max_retries,
+                        allow_local,
+                        &host_limits,
+                        &host_key,
+                        active_connections,
+                    )
+                    .await;
+                    match res {
+                        Ok(SegmentResult::Done)
+                            if !cancel.is_cancelled() && !fallback.is_cancelled() =>
+                        {
+                            // Work-stealing: split largest remaining active segment at midpoint!
+                            if let Some(stolen) = work_table.steal_largest() {
+                                let mut guard = seg_states.lock().await;
+                                work_table.sync_to_segments(&mut guard, &task_id_w, false);
+                                drop(guard);
+                                cur_dyn = stolen;
+                                continue;
+                            }
+                            live_worker_count.fetch_sub(1, Ordering::Relaxed);
+                            return Ok(SegmentResult::Done);
+                        }
+                        other => {
+                            live_worker_count.fetch_sub(1, Ordering::Relaxed);
+                            return other;
+                        }
+                    }
+                }
             });
         }
 
@@ -794,20 +898,21 @@ async fn execute_http_download(
     reporter_cancel.cancel();
     let _ = reporter_handle.await;
 
-    // Persist final segment progress on exit/pause.
+    // Persist final segment progress (including dynamically stolen segments) on exit/pause.
     {
         let mut snapshot = seg_states.lock().await;
-        for (idx, seg) in snapshot.iter_mut().enumerate() {
-            if let Some(atom) = seg_progress.get(idx) {
-                seg.downloaded_bytes = atom.load(Ordering::Relaxed);
-            }
-            if cancel_token.is_cancelled() && seg.state == SegmentState::Downloading {
-                seg.state = SegmentState::Paused;
+        if can_multi {
+            work_table.sync_to_segments(&mut snapshot, &task.id, cancel_token.is_cancelled());
+        } else if cancel_token.is_cancelled() {
+            for seg in snapshot.iter_mut() {
+                if seg.state == SegmentState::Downloading {
+                    seg.state = SegmentState::Paused;
+                }
             }
         }
         let cloned = snapshot.clone();
         drop(snapshot);
-        let _ = db.update_segment_progress(&task.id, &cloned);
+        let _ = db.replace_segments(&task.id, &cloned);
         let _ = tx.send(EngineUpdate::SegmentsUpdated {
             task_id: task.id.clone(),
             segments: cloned,
@@ -847,12 +952,21 @@ async fn execute_http_download(
     }
 
     let checksum_verified = if let Some(expected_hex) = task.checksum_sha256.as_deref() {
-        let expected_clean = expected_hex.trim().to_ascii_lowercase();
+        let expected_clean = expected_hex.trim();
         if !expected_clean.is_empty() {
-            let actual_hex = compute_sha256(&partial_path).await?;
-            if actual_hex != expected_clean {
+            let verify_path = partial_path.clone();
+            let expected_owned = expected_clean.to_string();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::checksum::verify_file_checksum(&verify_path, &expected_owned)
+            })
+            .await
+            .map_err(|e| StructuredError::integrity_failure(format!("Checksum worker error: {e}")))?
+            .map_err(|e| StructuredError::integrity_failure(format!("Checksum failed: {e}")))?;
+            let (ok, actual_hex, algo) = res;
+            if !ok {
                 return Err(StructuredError::integrity_failure(format!(
-                    "SHA-256 mismatch: expected {expected_clean}, got {actual_hex}."
+                    "{} mismatch: expected {expected_clean}, got {actual_hex}.",
+                    algo.label()
                 )));
             }
             Some(true)
@@ -885,6 +999,23 @@ async fn execute_http_download(
         }
     }
 
+    // Apply Windows Mark of the Web (`Zone.Identifier` ADS) if enabled.
+    if cfg.mark_of_the_web {
+        crate::postprocess::write_mark_of_the_web(
+            &task.file_path,
+            &probe.final_url,
+            meta.referer.as_deref(),
+        );
+    }
+
+    // Preserve server Last-Modified timestamp if requested.
+    let preserve_ts = meta
+        .preserve_server_timestamp
+        .unwrap_or(cfg.use_server_timestamp);
+    if preserve_ts && let Some(ref lm) = meta.last_modified {
+        crate::postprocess::apply_server_timestamp(&task.file_path, lm);
+    }
+
     Ok(RunOutcome::Completed {
         final_path: task.file_path,
         total_size: actual_size,
@@ -899,8 +1030,7 @@ enum SegmentResult {
 
 #[allow(clippy::too_many_arguments)]
 async fn download_segment_with_retries(
-    idx: usize,
-    seg: DownloadSegment,
+    dyn_seg: Arc<work_steal::DynamicSegment>,
     client: &Client,
     url: &str,
     base_headers: &HeaderMap,
@@ -908,7 +1038,6 @@ async fn download_segment_with_retries(
     shared_file: Arc<File>,
     partial_path: &Path,
     total_downloaded: Arc<AtomicU64>,
-    seg_atom: Arc<AtomicU64>,
     seg_states: Arc<Mutex<Vec<DownloadSegment>>>,
     global_limiter: BandwidthLimiter,
     task_limiter: BandwidthLimiter,
@@ -916,7 +1045,11 @@ async fn download_segment_with_retries(
     fallback: CancellationToken,
     max_retries: u32,
     allow_local: bool,
+    host_limits: &HostLimits,
+    host_key: &str,
+    active_conns: u16,
 ) -> Result<SegmentResult, StructuredError> {
+    let idx = dyn_seg.index as usize;
     let parsed_url =
         url::Url::parse(url).map_err(|e| StructuredError::invalid_url(e.to_string()))?;
     let mut attempt = 0_u32;
@@ -924,9 +1057,10 @@ async fn download_segment_with_retries(
         if cancel.is_cancelled() || fallback.is_cancelled() {
             return Ok(SegmentResult::Done);
         }
-        let already = seg_atom.load(Ordering::Relaxed);
-        let cur_start = seg.start_byte.saturating_add(already);
-        if cur_start > seg.end_byte {
+        let already = dyn_seg.downloaded.load(Ordering::Relaxed);
+        let cur_start = dyn_seg.start.saturating_add(already);
+        let seg_end = dyn_seg.end.load(Ordering::Relaxed);
+        if cur_start > seg_end {
             set_segment_state(&seg_states, idx, SegmentState::Completed).await;
             return Ok(SegmentResult::Done);
         }
@@ -934,7 +1068,7 @@ async fn download_segment_with_retries(
         set_segment_state(&seg_states, idx, SegmentState::Downloading).await;
 
         let mut req_headers = base_headers.clone();
-        let range_val = format!("bytes={cur_start}-{}", seg.end_byte);
+        let range_val = format!("bytes={cur_start}-{seg_end}");
         if let Ok(hv) = HeaderValue::from_str(&range_val) {
             req_headers.insert(RANGE, hv);
         }
@@ -979,6 +1113,15 @@ async fn download_segment_with_retries(
             return Ok(SegmentResult::FallbackToSingle);
         }
         if status != StatusCode::PARTIAL_CONTENT {
+            // Record adaptive per-host connection limit on throttling/rejection responses.
+            if matches!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::FORBIDDEN
+            ) {
+                host_limits.record_rejection(host_key, active_conns.saturating_sub(1).max(1));
+            }
             let err = StructuredError::http_status(
                 status.as_u16(),
                 format!("Segment {idx} received HTTP {status}"),
@@ -1009,7 +1152,6 @@ async fn download_segment_with_retries(
 
         let mut stream = resp.bytes_stream();
         let mut write_offset = cur_start;
-        let max_end = seg.end_byte;
         let mut stream_err: Option<StructuredError> = None;
         let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_BUFFER_BYTES);
         let mut buf_start_offset = write_offset;
@@ -1017,7 +1159,7 @@ async fn download_segment_with_retries(
         loop {
             let next_chunk = tokio::select! {
                 _ = cancel.cancelled() => {
-                    let _ = flush_write_buf(&shared_file, partial_path, &mut buf_start_offset, &mut write_buf, Some(&seg_atom), &total_downloaded).await;
+                    let _ = flush_write_buf(&shared_file, partial_path, &mut buf_start_offset, &mut write_buf, Some(&dyn_seg.downloaded), &total_downloaded).await;
                     return Ok(SegmentResult::Done);
                 }
                 _ = fallback.cancelled() => {
@@ -1035,6 +1177,8 @@ async fn download_segment_with_retries(
                     break;
                 }
             };
+            // Re-read live atomic end bound so work-stealing shrinks stop cleanly!
+            let max_end = dyn_seg.end.load(Ordering::Relaxed);
             if write_offset > max_end {
                 break;
             }
@@ -1046,7 +1190,7 @@ async fn download_segment_with_retries(
 
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    let _ = flush_write_buf(&shared_file, partial_path, &mut buf_start_offset, &mut write_buf, Some(&seg_atom), &total_downloaded).await;
+                    let _ = flush_write_buf(&shared_file, partial_path, &mut buf_start_offset, &mut write_buf, Some(&dyn_seg.downloaded), &total_downloaded).await;
                     return Ok(SegmentResult::Done);
                 }
                 _ = fallback.cancelled() => return Ok(SegmentResult::Done),
@@ -1065,7 +1209,7 @@ async fn download_segment_with_retries(
                     partial_path,
                     &mut buf_start_offset,
                     &mut write_buf,
-                    Some(&seg_atom),
+                    Some(&dyn_seg.downloaded),
                     &total_downloaded,
                 )
                 .await
@@ -1080,7 +1224,7 @@ async fn download_segment_with_retries(
             partial_path,
             &mut buf_start_offset,
             &mut write_buf,
-            Some(&seg_atom),
+            Some(&dyn_seg.downloaded),
             &total_downloaded,
         )
         .await
@@ -1101,8 +1245,14 @@ async fn download_segment_with_retries(
             return Err(err);
         }
 
-        let downloaded_so_far = seg_atom.load(Ordering::Relaxed);
-        if downloaded_so_far >= seg.total_bytes() {
+        let live_end = dyn_seg.end.load(Ordering::Relaxed);
+        let live_total = if live_end >= dyn_seg.start {
+            live_end.saturating_sub(dyn_seg.start).saturating_add(1)
+        } else {
+            0
+        };
+        let downloaded_so_far = dyn_seg.downloaded.load(Ordering::Relaxed);
+        if downloaded_so_far >= live_total {
             set_segment_state(&seg_states, idx, SegmentState::Completed).await;
             return Ok(SegmentResult::Done);
         }
@@ -1115,8 +1265,7 @@ async fn download_segment_with_retries(
         }
         set_segment_state(&seg_states, idx, SegmentState::Failed).await;
         return Err(StructuredError::network_unavailable(format!(
-            "Segment {idx} ended prematurely ({downloaded_so_far}/{} bytes).",
-            seg.total_bytes()
+            "Segment {idx} ended prematurely ({downloaded_so_far}/{live_total} bytes).",
         )));
     }
 }
@@ -1709,6 +1858,11 @@ fn build_client(
         // Always enforce TLS validation per PRD Section 6.5 unless explicitly overridden.
         .danger_accept_invalid_certs(!cfg.verify_tls);
 
+    let eff_http = meta.http_version.unwrap_or(cfg.http_version);
+    if eff_http == mdm_models::HttpVersionMode::Http1PerWorker {
+        builder = builder.http1_only();
+    }
+
     let task_proxy = meta.proxy_url.as_deref().filter(|s| !s.trim().is_empty());
     let global_proxy = cfg.proxy_url.as_deref().filter(|s| !s.trim().is_empty());
     let using_global_proxy = task_proxy.is_none() && global_proxy.is_some();
@@ -1854,6 +2008,7 @@ fn build_request_headers(
     Ok(headers)
 }
 
+#[allow(dead_code)]
 async fn compute_sha256(path: &Path) -> Result<String, StructuredError> {
     let p = path.to_path_buf();
     tokio::task::spawn_blocking(move || crate::process::sha256_file(&p))

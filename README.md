@@ -162,16 +162,16 @@ cargo test -p mdm-database --test database_tests
 # Run tests via the helper script
 .\scripts\build.ps1
 
-# Run tests + build release binary (outputs portable-x64-v1.3.0.exe)
+# Run tests + build release binary (outputs portable-x64-v1.4.0.exe)
 .\scripts\build.ps1 -Release
 
-# Build ARM64 release + installer (outputs portable-arm64-v1.3.0.exe & setup-arm64-v1.3.0.exe)
+# Build ARM64 release + installer (outputs portable-arm64-v1.4.0.exe & setup-arm64-v1.4.0.exe)
 .\scripts\build.ps1 -Arch arm64 -Release -Installer
 
 # Build both x64 and ARM64 release binaries + installers
 .\scripts\build.ps1 -Arch both -Release -Installer
 
-# Run tests + x64 release build + compile Inno Setup installer (target\installer\setup-x64-v1.3.0.exe)
+# Run tests + x64 release build + compile Inno Setup installer (target\installer\setup-x64-v1.4.0.exe)
 .\scripts\build.ps1 -Release -Installer
 
 # Manually compile the Inno Setup installer after a release build

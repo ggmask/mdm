@@ -3,7 +3,7 @@ use chrono::Utc;
 use rusqlite::Connection;
 
 use crate::repositories::helpers::format_dt;
-use crate::schema::{SCHEMA_V1, SCHEMA_V3_INDEXES_AND_FTS};
+use crate::schema::{SCHEMA_V1, SCHEMA_V3_INDEXES_AND_FTS, SCHEMA_V4_PRISM_PARITY};
 
 pub fn run_migrations(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(
@@ -68,6 +68,16 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
         tx.commit().context("commit V3 migration")?;
     }
 
+    if current_version < 4 {
+        let tx = conn.transaction().context("begin V4 migration")?;
+        apply_v4_prism_parity(&tx).context("failed to apply V4 schema upgrades")?;
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![4_i64, format_dt(Utc::now())],
+        )?;
+        tx.commit().context("commit V4 migration")?;
+    }
+
     Ok(())
 }
 
@@ -129,5 +139,31 @@ fn apply_v3_upgrades(conn: &Connection) -> Result<()> {
 
     // 3. Apply new composite/search indexes and FTS5 trigram index for 100k+ history search.
     conn.execute_batch(SCHEMA_V3_INDEXES_AND_FTS)?;
+    Ok(())
+}
+
+fn apply_v4_prism_parity(conn: &Connection) -> Result<()> {
+    let dl_cols = table_columns(conn, "downloads")?;
+    for (col, def) in [
+        ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+        ("trashed", "INTEGER NOT NULL DEFAULT 0"),
+        ("mirrors_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ] {
+        if !dl_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+            conn.execute(&format!("ALTER TABLE downloads ADD COLUMN {col} {def}"), [])?;
+        }
+    }
+
+    let sched_cols = table_columns(conn, "schedules")?;
+    for (col, def) in [
+        ("post_action", "TEXT NOT NULL DEFAULT 'none'"),
+        ("post_action_command", "TEXT"),
+    ] {
+        if !sched_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+            conn.execute(&format!("ALTER TABLE schedules ADD COLUMN {col} {def}"), [])?;
+        }
+    }
+
+    conn.execute_batch(SCHEMA_V4_PRISM_PARITY)?;
     Ok(())
 }

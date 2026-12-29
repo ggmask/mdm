@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>MDM</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">MDM Downloader</div>
+    <div id="statusBadge" class="status">Checking…</div>
+  </header>
+
+  <div class="row">
+    <label for="captureToggle">Capture browser downloads</label>
+    <input id="captureToggle" type="checkbox" />
+  </div>
+
+  <button id="sendVideoBtn" class="primary">Download current page video</button>
+  <button id="openOptionsBtn">Connection &amp; Rules (Options)</button>
+
+  <div id="feedback" class="muted"></div>
+
+  <div class="streams">
+    <div class="muted" style="margin: 6px 0;">Detected streams on this tab:</div>
+    <div id="streamsList"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

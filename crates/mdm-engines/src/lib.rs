@@ -1,13 +1,22 @@
+pub mod antivirus;
 pub mod app_update;
 pub mod aria2;
+pub mod batch;
 pub mod bencode;
+pub mod checksum;
 pub mod components;
+pub mod ftp;
+pub mod grabber;
 pub mod http;
+pub mod huggingface;
+pub mod postprocess;
+pub mod power;
 pub mod process;
 pub mod security;
 pub mod throttle;
 pub mod traits;
 pub mod ytdlp;
+pub mod zip_peek;
 
 pub use aria2::{Aria2Config, Aria2Engine};
 pub use http::{HttpEngine, HttpEngineConfig, ProbeResult};

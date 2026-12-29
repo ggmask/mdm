@@ -11,14 +11,15 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use mdm_models::{
-    AppSettings, BackupBundle, DownloadEngineKind, DownloadSegment, DownloadTask, EngineBinaryInfo,
-    HistoryRecord, QueueConfig, QueueItem, QueueKind, ScheduleRule, TaskEventRecord,
+    AppSettings, BackupBundle, DownloadEngineKind, DownloadSegment, DownloadStatistics,
+    DownloadTask, EngineBinaryInfo, HistoryRecord, QueueConfig, QueueItem, QueueKind, ScheduleRule,
+    TaskEventRecord,
 };
 use rusqlite::{Connection, OpenFlags};
 
 use crate::repositories::{
     downloads_repo, engines_repo, events_repo, history_repo, queue_repo, schedules_repo,
-    segments_repo, settings_repo,
+    segments_repo, settings_repo, stats_repo,
 };
 
 struct TempFileGuard(PathBuf);
@@ -214,9 +215,9 @@ impl Database {
                 |row| row.get(0),
             )
             .unwrap_or(0);
-        if backup_version > 3 {
+        if backup_version > 4 {
             anyhow::bail!(
-                "Backup schema version ({backup_version}) is newer than this app supports (3)"
+                "Backup schema version ({backup_version}) is newer than this app supports (4)"
             );
         }
 
@@ -348,6 +349,21 @@ impl Database {
     pub fn load_queue_config(&self) -> Result<QueueConfig> {
         let conn = self.lock()?;
         Ok(queue_repo::load_queue_config(&conn)?.unwrap_or_default())
+    }
+
+    pub fn record_completed_stat(&self, bytes: u64, host: &str, category: &str) -> Result<()> {
+        let conn = self.lock()?;
+        stats_repo::record_completed(&conn, bytes, host, category)
+    }
+
+    pub fn load_statistics(&self, top_hosts: usize, days: usize) -> Result<DownloadStatistics> {
+        let conn = self.lock()?;
+        stats_repo::load_statistics(&conn, top_hosts, days)
+    }
+
+    pub fn clear_statistics(&self) -> Result<()> {
+        let conn = self.lock()?;
+        stats_repo::clear_statistics(&conn)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {

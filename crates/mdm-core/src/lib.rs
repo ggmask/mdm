@@ -1,6 +1,7 @@
 pub mod clipboard;
 pub mod diagnostics;
 pub mod events;
+pub mod ipc;
 pub mod manager;
 pub mod notifications;
 pub mod queue;
@@ -9,12 +10,15 @@ pub mod scheduler;
 pub use diagnostics::{LogBuffer, init_tracing};
 pub use events::EventBus;
 pub use manager::{DownloadManager, ManagerSnapshot};
-pub use mdm_database::credentials::protect_secret;
+pub use mdm_database::credentials::{protect_secret, unprotect_secret};
 pub use mdm_engines::app_update::{
     self, AppUpdateAsset, AppUpdateCancelHandle, AppUpdateInfo, BUY_ME_A_COFFEE_URL, ISSUES_URL,
     RELEASES_URL, REPO_URL, check_for_app_update, download_app_update_asset,
 };
 pub use mdm_engines::ytdlp::is_explicit_playlist_url;
+pub use mdm_engines::{
+    antivirus, batch, checksum, grabber, huggingface, postprocess, power, zip_peek,
+};
 
 /// Returns `true` when the current executable appears to be installed via the Inno Setup installer.
 pub fn is_likely_installed_copy() -> bool {

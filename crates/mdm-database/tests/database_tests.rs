@@ -37,6 +37,9 @@ fn make_sample_task(id: &str, status: DownloadState) -> DownloadTask {
         checksum_sha256: None,
         checksum_verified: None,
         file_missing: false,
+        pinned: false,
+        trashed: false,
+        mirrors: Vec::new(),
         created_at: now,
         updated_at: now,
         started_at: Some(now),
@@ -248,6 +251,8 @@ fn backup_handles_apostrophe_path_invalid_restore_and_schedules_crud() {
         next_run_at: None,
         active_until: None,
         weekly_weekday: None,
+        post_action: mdm_models::PostQueueAction::None,
+        post_action_command: None,
     };
     db.upsert_schedule(&rule).expect("upsert schedule");
     let list = db.list_schedules().expect("list schedules");
@@ -326,4 +331,35 @@ fn corrupt_settings_json_returns_error_instead_of_overwriting() {
         )
         .expect("read raw");
     assert_eq!(raw, "{corrupt");
+}
+
+#[test]
+fn v4_statistics_pinned_trashed_and_mirrors_roundtrip() {
+    let db = Database::open_in_memory().expect("open mem");
+    let mut task = make_sample_task("v4-task", DownloadState::Completed);
+    task.pinned = true;
+    task.trashed = true;
+    task.mirrors = vec!["https://mirror1.example.com/a.zip".into()];
+    db.upsert_task(&task).expect("upsert v4");
+
+    let loaded = db.get_task("v4-task").expect("get").expect("exists");
+    assert!(loaded.pinned);
+    assert!(loaded.trashed);
+    assert_eq!(loaded.mirrors, vec!["https://mirror1.example.com/a.zip"]);
+
+    db.record_completed_stat(1024, "example.com", "Archives")
+        .expect("record 1");
+    db.record_completed_stat(2048, "example.com", "Archives")
+        .expect("record 2");
+    let stats = db.load_statistics(10, 30).expect("load stats");
+    assert_eq!(stats.total_bytes, 3072);
+    assert_eq!(stats.total_count, 2);
+    assert_eq!(stats.top_hosts[0].host, "example.com");
+    assert_eq!(stats.top_hosts[0].bytes, 3072);
+    assert_eq!(stats.by_category[0].category, "Archives");
+
+    db.clear_statistics().expect("clear stats");
+    let empty = db.load_statistics(10, 30).expect("load empty");
+    assert_eq!(empty.total_bytes, 0);
+    assert_eq!(empty.total_count, 0);
 }

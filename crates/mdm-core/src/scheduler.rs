@@ -166,6 +166,8 @@ mod tests {
             next_run_at: None,
             active_until: None,
             weekly_weekday: Some(0), // Monday
+            post_action: mdm_models::PostQueueAction::None,
+            post_action_command: None,
         };
         let next = compute_next_run(&rule, now_local).expect("next run");
         let next_local = next.with_timezone(&Local);

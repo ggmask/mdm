@@ -415,6 +415,46 @@ impl FileCategory {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChecksumAlgorithm {
+    Md5,
+    Sha1,
+    Sha256,
+}
+
+impl ChecksumAlgorithm {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Md5 => "MD5",
+            Self::Sha1 => "SHA-1",
+            Self::Sha256 => "SHA-256",
+        }
+    }
+
+    /// Detects the hash algorithm from a hex digest string (`32` = MD5, `40` = SHA-1, `64` = SHA-256).
+    pub fn detect_from_hex(raw: &str) -> Option<Self> {
+        let clean = raw
+            .trim()
+            .strip_prefix("sha256:")
+            .or_else(|| raw.trim().strip_prefix("SHA256:"))
+            .or_else(|| raw.trim().strip_prefix("sha1:"))
+            .or_else(|| raw.trim().strip_prefix("SHA1:"))
+            .or_else(|| raw.trim().strip_prefix("md5:"))
+            .or_else(|| raw.trim().strip_prefix("MD5:"))
+            .unwrap_or(raw.trim());
+        if !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        match clean.len() {
+            32 => Some(Self::Md5),
+            40 => Some(Self::Sha1),
+            64 => Some(Self::Sha256),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadTask {
     pub id: DownloadId,
@@ -440,6 +480,12 @@ pub struct DownloadTask {
     pub checksum_sha256: Option<String>,
     pub checksum_verified: Option<bool>,
     pub file_missing: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub trashed: bool,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
@@ -571,6 +617,12 @@ pub struct HttpTaskMetadata {
     pub auto_extract_archive: bool,
     #[serde(default = "default_true_http")]
     pub use_partial_extension: bool,
+    #[serde(default)]
+    pub http_version: Option<crate::settings::HttpVersionMode>,
+    #[serde(default)]
+    pub preserve_server_timestamp: Option<bool>,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
 }
 
 impl Default for HttpTaskMetadata {
@@ -593,6 +645,9 @@ impl Default for HttpTaskMetadata {
             read_timeout_secs: None,
             auto_extract_archive: false,
             use_partial_extension: true,
+            http_version: None,
+            preserve_server_timestamp: None,
+            mirrors: Vec::new(),
         }
     }
 }
@@ -630,6 +685,22 @@ pub struct VideoTaskMetadata {
     pub child_pid: Option<u32>,
     #[serde(default)]
     pub duplicate_policy: Option<crate::settings::DuplicatePolicy>,
+    #[serde(default)]
+    pub sponsorblock: crate::settings::SponsorBlockMode,
+    #[serde(default)]
+    pub preferred_codec: crate::settings::PreferredVideoCodec,
+    #[serde(default)]
+    pub section_start: Option<String>,
+    #[serde(default)]
+    pub section_end: Option<String>,
+    #[serde(default)]
+    pub remux_to_mp4: bool,
+    #[serde(default)]
+    pub remove_after_remux: bool,
+    #[serde(default)]
+    pub number_playlist_videos: bool,
+    #[serde(default)]
+    pub accelerate_http: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -671,6 +742,8 @@ pub struct NewHttpDownloadRequest {
     pub auto_extract_archive: bool,
     #[serde(default)]
     pub duplicate_override: Option<crate::settings::DuplicatePolicy>,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
 }
 
 impl NewHttpDownloadRequest {
@@ -694,6 +767,7 @@ impl NewHttpDownloadRequest {
             auto_start: true,
             auto_extract_archive: false,
             duplicate_override: None,
+            mirrors: Vec::new(),
         }
     }
 }

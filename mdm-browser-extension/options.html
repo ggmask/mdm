@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>MDM Extension Options</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: #0f172a;
+      color: #e2e8f0;
+      max-width: 640px;
+      margin: 28px auto;
+      padding: 0 18px;
+    }
+    h1 { color: #22d3ee; font-size: 20px; margin-bottom: 6px; }
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 16px;
+      margin-top: 14px;
+    }
+    label { display: block; font-size: 13px; margin-bottom: 4px; color: #cbd5e1; }
+    input[type="text"], input[type="number"], textarea, select {
+      width: 100%;
+      box-sizing: border-box;
+      background: #0f172a;
+      color: #f8fafc;
+      border: 1px solid #475569;
+      border-radius: 6px;
+      padding: 8px;
+      margin-bottom: 12px;
+      font-family: inherit;
+    }
+    .row { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+    .row label { margin: 0; }
+    button {
+      background: #0891b2;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 9px 16px;
+      font-weight: 600;
+      cursor: pointer;
+      margin-right: 8px;
+    }
+    button.secondary { background: #334155; }
+    #status { margin-top: 10px; font-size: 13px; color: #94a3b8; }
+  </style>
+</head>
+<body>
+  <h1>MDM Browser Extension — Options</h1>
+  <p style="color:#94a3b8;font-size:13px;">
+    In MDM desktop app, go to <strong>Settings → Advanced</strong>, enable
+    <em>Local IPC API (127.0.0.1)</em>, restart MDM, then copy the Port &amp; Token below.
+  </p>
+
+  <div class="card">
+    <label for="port">MDM IPC Port</label>
+    <input id="port" type="text" placeholder="e.g. 54321" />
+
+    <label for="token">MDM Bearer Token (256-bit)</label>
+    <input id="token" type="text" placeholder="Paste token from MDM Settings → Advanced" />
+
+    <button id="testBtn" class="secondary">Test Connection</button>
+    <button id="saveBtn">Save Settings</button>
+    <div id="status"></div>
+  </div>
+
+  <div class="card">
+    <div class="row"><input id="enabled" type="checkbox" /><label for="enabled">Intercept browser downloads automatically</label></div>
+    <div class="row"><input id="videoButton" type="checkbox" /><label for="videoButton">Show floating "Download with MDM" button on videos</label></div>
+    <div class="row"><input id="shareCookies" type="checkbox" /><label for="shareCookies">Forward cookies to MDM (encrypted at rest via Windows DPAPI v2)</label></div>
+    <div class="row"><input id="holdToCapture" type="checkbox" /><label for="holdToCapture">Invert bypass key (capture ONLY when key is held)</label></div>
+
+    <label for="bypassKey">Bypass / Hold Key</label>
+    <select id="bypassKey">
+      <option value="Alt">Alt</option>
+      <option value="Ctrl">Ctrl</option>
+      <option value="Shift">Shift</option>
+      <option value="None">None</option>
+    </select>
+
+    <label for="minSizeKb">Minimum file size to intercept (KiB, 0 = all)</label>
+    <input id="minSizeKb" type="number" min="0" />
+
+    <label for="extensions">Captured extensions (comma-separated)</label>
+    <textarea id="extensions" rows="3"></textarea>
+
+    <label for="excludedSites">Excluded hosts (comma-separated, wildcards like *.example.com)</label>
+    <textarea id="excludedSites" rows="2"></textarea>
+  </div>
+
+  <script src="options.js"></script>
+</body>
+</html>

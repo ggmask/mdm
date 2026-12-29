@@ -105,4 +105,8 @@ pub struct ScheduleRule {
     /// so missed runs never drift the scheduled day.
     #[serde(default)]
     pub weekly_weekday: Option<u8>,
+    #[serde(default)]
+    pub post_action: crate::settings::PostQueueAction,
+    #[serde(default)]
+    pub post_action_command: Option<String>,
 }

@@ -559,6 +559,9 @@ impl DownloadManager {
             checksum_sha256: req.checksum_sha256,
             checksum_verified: None,
             file_missing: false,
+            pinned: false,
+            trashed: false,
+            mirrors: req.mirrors,
             created_at: now,
             updated_at: now,
             started_at: None,
@@ -603,6 +606,7 @@ impl DownloadManager {
                 auto_start,
                 auto_extract_archive: false,
                 duplicate_override: None,
+                mirrors: Vec::new(),
             };
             results.push(self.add_http_download(req).await);
         }
@@ -751,6 +755,14 @@ impl DownloadManager {
                 custom_headers: req.custom_headers.clone(),
                 child_pid: None,
                 duplicate_policy: Some(settings.downloads.duplicate_policy),
+                sponsorblock: settings.video.sponsorblock,
+                preferred_codec: settings.video.preferred_codec,
+                section_start: None,
+                section_end: None,
+                remux_to_mp4: settings.video.remux_to_mp4,
+                remove_after_remux: settings.video.remove_after_remux,
+                number_playlist_videos: settings.video.number_playlist_videos,
+                accelerate_http: settings.video.accelerate_http,
             };
 
             let id = new_download_id();
@@ -783,6 +795,9 @@ impl DownloadManager {
                 checksum_sha256: None,
                 checksum_verified: None,
                 file_missing: false,
+                pinned: false,
+                trashed: false,
+                mirrors: Vec::new(),
                 created_at: now,
                 updated_at: now,
                 started_at: None,
@@ -974,6 +989,9 @@ impl DownloadManager {
             checksum_sha256: None,
             checksum_verified: None,
             file_missing: false,
+            pinned: false,
+            trashed: false,
+            mirrors: Vec::new(),
             created_at: now,
             updated_at: now,
             started_at: None,
@@ -1861,6 +1879,109 @@ impl DownloadManager {
         self.update_settings(defaults).await
     }
 
+    pub fn load_statistics(&self) -> Result<mdm_models::DownloadStatistics> {
+        self.db.load_statistics(20, 30)
+    }
+
+    pub fn clear_statistics(&self) -> Result<()> {
+        self.db.clear_statistics()
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.managed_engines_dir
+            .parent()
+            .unwrap_or(&self.managed_engines_dir)
+            .to_path_buf()
+    }
+
+    pub async fn set_task_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        let updated = {
+            let mut tasks = self.tasks.write().await;
+            let task = tasks
+                .get_mut(id)
+                .ok_or_else(|| anyhow::anyhow!("Task not found: {id}"))?;
+            task.pinned = pinned;
+            task.updated_at = Utc::now();
+            task.clone()
+        };
+        self.db.upsert_task(&updated)?;
+        self.bump_version();
+        Ok(())
+    }
+
+    pub async fn set_task_trashed(&self, id: &str, trashed: bool) -> Result<()> {
+        if trashed {
+            let _ = self.pause_task(id).await;
+        }
+        let updated = {
+            let mut tasks = self.tasks.write().await;
+            let task = tasks
+                .get_mut(id)
+                .ok_or_else(|| anyhow::anyhow!("Task not found: {id}"))?;
+            task.trashed = trashed;
+            task.updated_at = Utc::now();
+            task.clone()
+        };
+        self.db.upsert_task(&updated)?;
+        self.bump_version();
+        Ok(())
+    }
+
+    pub async fn empty_trash(&self) -> Result<usize> {
+        let ids: Vec<String> = {
+            let tasks = self.tasks.read().await;
+            tasks
+                .values()
+                .filter(|t| t.trashed)
+                .map(|t| t.id.clone())
+                .collect()
+        };
+        let count = ids.len();
+        for id in ids {
+            let _ = self.remove_task(&id, false).await;
+        }
+        Ok(count)
+    }
+
+    pub async fn add_batch_downloads(
+        &self,
+        urls: Vec<String>,
+        save_dir: Option<PathBuf>,
+        auto_start: bool,
+    ) -> (Vec<DownloadId>, Vec<String>) {
+        let mut added = Vec::new();
+        let mut errs = Vec::new();
+        for url in urls {
+            let mut req = NewHttpDownloadRequest::simple(url.clone());
+            req.save_dir = save_dir.clone();
+            req.auto_start = auto_start;
+            match self.add_http_download(req).await {
+                Ok(id) => added.push(id),
+                Err(e) => errs.push(format!("{url}: {e}")),
+            }
+        }
+        (added, errs)
+    }
+
+    pub async fn apply_post_queue_action(&self) {
+        let (action, cmd) = {
+            let q = self.queue.lock().await;
+            (
+                q.config.post_queue_action,
+                q.config.post_queue_command.clone(),
+            )
+        };
+        if matches!(
+            action,
+            mdm_models::PostQueueAction::None | mdm_models::PostQueueAction::ExitApp
+        ) {
+            return;
+        }
+        if let Err(e) = mdm_engines::power::execute_power_action(action, cmd.as_deref()) {
+            tracing::warn!("Post-queue action {:?} failed: {e}", action);
+        }
+    }
+
     pub async fn refresh_engines(&self, check_remote: bool) -> Vec<EngineBinaryInfo> {
         let eng_settings = self.settings.read().await.engines.clone();
         let mut infos = check_all_components(&eng_settings, &self.managed_engines_dir).await;
@@ -2535,6 +2656,15 @@ impl DownloadManager {
                     if let Err(err) = self.db.insert_history_from_task(t) {
                         tracing::warn!(task_id = %task_id, "Failed to insert history: {err}");
                     }
+                    let host_for_stat = url::Url::parse(&t.url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(String::from))
+                        .unwrap_or_default();
+                    let _ = self.db.record_completed_stat(
+                        total_size,
+                        &host_for_stat,
+                        t.category.label(),
+                    );
                     let _ = self
                         .db
                         .append_event(&task_id, "completed", "Download completed");
@@ -2552,6 +2682,53 @@ impl DownloadManager {
                         final_path,
                     )
                 };
+
+                // Post-download antivirus scan + safe auto-open + chime sound (Prism parity).
+                {
+                    let cur_settings = self.settings.read().await.clone();
+                    if cur_settings.sounds.enabled && cur_settings.sounds.on_complete {
+                        mdm_engines::power::play_system_chime();
+                    }
+                    if cur_settings.antivirus.enabled {
+                        let av_cfg = cur_settings.antivirus.clone();
+                        let scan_path = final_for_extract.clone();
+                        let db_av = self.db.clone();
+                        let ev_av = self.events.clone();
+                        let tid_av = task_id.clone();
+                        let tname_av = name.clone();
+                        tokio::spawn(async move {
+                            match mdm_engines::antivirus::scan_file(&av_cfg, &scan_path).await {
+                                mdm_engines::antivirus::ScanResult::Clean => {
+                                    let _ = db_av.append_event(
+                                        &tid_av,
+                                        "av_clean",
+                                        "Antivirus scan clean",
+                                    );
+                                }
+                                mdm_engines::antivirus::ScanResult::Infected { detail } => {
+                                    let _ = db_av.append_event(&tid_av, "av_infected", &detail);
+                                    send_notification(
+                                        &ev_av,
+                                        notify_enabled,
+                                        "Threat Detected",
+                                        format!("{tname_av}: {detail}"),
+                                        true,
+                                    );
+                                }
+                                mdm_engines::antivirus::ScanResult::Error { detail } => {
+                                    let _ = db_av.append_event(&tid_av, "av_error", &detail);
+                                }
+                                mdm_engines::antivirus::ScanResult::Skipped => {}
+                            }
+                        });
+                    }
+                    if cur_settings.downloads.open_when_finished {
+                        let _ = mdm_engines::postprocess::maybe_auto_open(
+                            &cur_settings.downloads,
+                            &final_for_extract,
+                        );
+                    }
+                }
 
                 if should_extract {
                     let db_ext = self.db.clone();
@@ -2785,6 +2962,8 @@ impl DownloadManager {
                 *self.auto_exit_countdown.lock().await = Some(delay);
                 self.events
                     .publish(AppEvent::AutoExitCountdown(Some(delay)));
+            } else {
+                self.apply_post_queue_action().await;
             }
         }
     }
@@ -2998,6 +3177,10 @@ fn build_http_config(settings: &AppSettings, allow_local_targets: bool) -> HttpE
         verify_tls: settings.downloads.verify_tls,
         allow_ftp: settings.advanced.ftp_enabled,
         allow_local_targets,
+        http_version: settings.downloads.http_version,
+        mark_of_the_web: settings.downloads.mark_of_the_web,
+        use_server_timestamp: settings.downloads.use_server_timestamp,
+        max_connections_per_host: settings.downloads.max_connections_per_host,
     }
 }
 
@@ -3074,6 +3257,8 @@ fn build_aria2_config(settings: &AppSettings) -> Aria2Config {
             None
         },
         proxy_password: proxy_pass,
+        extra_trackers: settings.torrent.extra_trackers.clone(),
+        no_wrapper_folder: settings.torrent.no_wrapper_folder,
     }
 }
 

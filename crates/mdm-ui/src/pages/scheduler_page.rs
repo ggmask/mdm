@@ -214,6 +214,8 @@ pub fn render_scheduler_page(
                         next_run_at: None,
                         active_until: None,
                         weekly_weekday: None,
+                        post_action: mdm_models::PostQueueAction::None,
+                        post_action_command: None,
                     };
                     out = SchedulerPageAction::Upsert(rule);
                 }

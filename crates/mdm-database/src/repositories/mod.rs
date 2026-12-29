@@ -7,3 +7,4 @@ pub mod queue_repo;
 pub mod schedules_repo;
 pub mod segments_repo;
 pub mod settings_repo;
+pub mod stats_repo;

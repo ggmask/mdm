@@ -181,3 +181,14 @@ END;
 
 INSERT INTO history_fts(history_fts) VALUES('rebuild');
 "#;
+
+pub const SCHEMA_V4_PRISM_PARITY: &str = r#"
+CREATE TABLE IF NOT EXISTS statistics (
+    kind TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (kind, bucket)
+);
+CREATE INDEX IF NOT EXISTS idx_statistics_kind_bytes ON statistics(kind, bytes DESC);
+"#;

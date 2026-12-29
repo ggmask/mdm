@@ -17,14 +17,16 @@ const UPSERT_DOWNLOAD_SQL: &str = "
         upload_speed_bps, uploaded_size, eta_seconds, connections,
         max_speed_bps, priority, retry_count, max_retries,
         checksum_sha256, checksum_verified, file_missing,
-        created_at, updated_at, started_at, completed_at, error_json
+        created_at, updated_at, started_at, completed_at, error_json,
+        pinned, trashed, mirrors_json
     ) VALUES (
         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
         ?9, ?10, ?11, ?12,
         ?13, ?14, ?15, ?16,
         ?17, ?18, ?19, ?20,
         ?21, ?22, ?23,
-        ?24, ?25, ?26, ?27, ?28
+        ?24, ?25, ?26, ?27, ?28,
+        ?29, ?30, ?31
     )
     ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
@@ -52,7 +54,10 @@ const UPSERT_DOWNLOAD_SQL: &str = "
         updated_at = excluded.updated_at,
         started_at = excluded.started_at,
         completed_at = excluded.completed_at,
-        error_json = excluded.error_json
+        error_json = excluded.error_json,
+        pinned = excluded.pinned,
+        trashed = excluded.trashed,
+        mirrors_json = excluded.mirrors_json
 ";
 
 const UPSERT_METADATA_SQL: &str = "
@@ -111,6 +116,9 @@ pub fn upsert_task_in_tx(conn: &Connection, task: &DownloadTask) -> Result<()> {
         task.started_at.map(format_dt),
         task.completed_at.map(format_dt),
         error_json,
+        if task.pinned { 1_i64 } else { 0_i64 },
+        if task.trashed { 1_i64 } else { 0_i64 },
+        serde_json::to_string(&task.mirrors).unwrap_or_else(|_| "[]".to_string()),
     ])?;
     let metadata_json =
         serde_json::to_string(&task.metadata).context("serialize engine metadata")?;
@@ -236,6 +244,7 @@ pub fn get_task(conn: &Connection, id: &str) -> Result<Option<DownloadTask>> {
             d.max_speed_bps, d.priority, d.retry_count, d.max_retries,
             d.checksum_sha256, d.checksum_verified, d.file_missing,
             d.created_at, d.updated_at, d.started_at, d.completed_at, d.error_json,
+            d.pinned, d.trashed, d.mirrors_json,
             m.metadata_json
         FROM downloads d
         LEFT JOIN engine_metadata m ON m.task_id = d.id
@@ -258,6 +267,7 @@ pub fn list_all_tasks(conn: &Connection) -> Result<Vec<DownloadTask>> {
             d.max_speed_bps, d.priority, d.retry_count, d.max_retries,
             d.checksum_sha256, d.checksum_verified, d.file_missing,
             d.created_at, d.updated_at, d.started_at, d.completed_at, d.error_json,
+            d.pinned, d.trashed, d.mirrors_json,
             m.metadata_json
         FROM downloads d
         LEFT JOIN engine_metadata m ON m.task_id = d.id
@@ -323,7 +333,10 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadTask> {
     let started_at: Option<String> = row.get(25)?;
     let completed_at: Option<String> = row.get(26)?;
     let error_json: Option<String> = row.get(27)?;
-    let metadata_json: Option<String> = row.get(28)?;
+    let pinned: i64 = row.get(28)?;
+    let trashed: i64 = row.get(29)?;
+    let mirrors_json: Option<String> = row.get(30)?;
+    let metadata_json: Option<String> = row.get(31)?;
 
     let engine = DownloadEngineKind::from_str_lossy(&engine_str);
     let error: Option<StructuredError> = match error_json.as_deref() {
@@ -332,9 +345,13 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadTask> {
         })?),
         _ => None,
     };
+    let mirrors: Vec<String> = mirrors_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok())
+        .unwrap_or_default();
     let metadata: EngineMetadata = match metadata_json.as_deref() {
         Some(j) if !j.is_empty() => serde_json::from_str(j).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(28, rusqlite::types::Type::Text, Box::new(e))
+            rusqlite::Error::FromSqlConversionFailure(31, rusqlite::types::Type::Text, Box::new(e))
         })?,
         _ => match engine {
             DownloadEngineKind::Http => EngineMetadata::Http(Default::default()),
@@ -367,6 +384,9 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadTask> {
         checksum_sha256,
         checksum_verified: checksum_verified.map(|v| v != 0),
         file_missing: file_missing != 0,
+        pinned: pinned != 0,
+        trashed: trashed != 0,
+        mirrors,
         created_at: parse_dt_row(&created_at, 23)?,
         updated_at: parse_dt_row(&updated_at, 24)?,
         started_at: parse_opt_dt(started_at, 25)?,

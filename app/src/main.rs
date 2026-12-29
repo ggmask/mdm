@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cli;
+mod mcp;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -114,6 +117,32 @@ impl Drop for SingleInstanceGuard {
 }
 
 fn main() -> anyhow::Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = raw_args.first() {
+        let (_, default_data_dir) = DownloadManager::default_dirs();
+        if first == "--mcp" {
+            let code = mcp::run_mcp_server(default_data_dir);
+            std::process::exit(code);
+        }
+        if matches!(
+            first.as_str(),
+            "add"
+                | "list"
+                | "get"
+                | "wait"
+                | "pause"
+                | "resume"
+                | "remove"
+                | "stats"
+                | "queues"
+                | "queue"
+                | "limit"
+        ) {
+            let code = cli::run_cli(first, &raw_args[1..], &default_data_dir);
+            std::process::exit(code);
+        }
+    }
+
     let cli = parse_args()?;
 
     #[cfg(windows)]
@@ -147,11 +176,23 @@ fn main() -> anyhow::Result<()> {
 
     let manager = rt.block_on(DownloadManager::new_with_dirs(
         downloads_dir,
-        data_dir,
+        data_dir.clone(),
         false,
         log_buffer,
     ))?;
     let rt_handle = rt.handle().clone();
+
+    // Start the pure-Rust loopback Bearer-token IPC server (requests are rejected unless
+    // automation.ipc_enabled or automation.mcp_enabled is turned on in Settings).
+    let ipc_cancel = tokio_util::sync::CancellationToken::new();
+    let ipc_mgr = Arc::clone(&manager);
+    let ipc_cancel_clone = ipc_cancel.clone();
+    let ipc_dir = data_dir;
+    rt.spawn(async move {
+        if let Err(e) = mdm_core::ipc::spawn_ipc_server(ipc_mgr, ipc_dir, ipc_cancel_clone).await {
+            tracing::warn!("Failed starting local IPC control server: {e}");
+        }
+    });
 
     let initial_snap = rt.block_on(manager.snapshot());
     let initial_dark =
@@ -183,6 +224,7 @@ fn main() -> anyhow::Result<()> {
         }),
     );
 
+    ipc_cancel.cancel();
     rt.block_on(mgr_for_exit.shutdown());
 
     if let Err(err) = run_res {

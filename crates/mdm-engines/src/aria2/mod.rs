@@ -33,6 +33,8 @@ pub struct Aria2Config {
     pub proxy_url: Option<String>,
     pub proxy_username: Option<String>,
     pub proxy_password: Option<String>,
+    pub extra_trackers: Vec<String>,
+    pub no_wrapper_folder: bool,
 }
 
 impl Default for Aria2Config {
@@ -50,6 +52,8 @@ impl Default for Aria2Config {
             proxy_url: None,
             proxy_username: None,
             proxy_password: None,
+            extra_trackers: Vec::new(),
+            no_wrapper_folder: false,
         }
     }
 }
@@ -198,6 +202,22 @@ quiet=true\n",
             {
                 conf.push_str(&format!("all-proxy-passwd={}\n", sanitize_val(pass)));
             }
+        }
+        let valid_trackers: Vec<String> = cfg
+            .extra_trackers
+            .iter()
+            .map(|t| sanitize_val(t.trim()))
+            .filter(|t| {
+                !t.is_empty()
+                    && (t.starts_with("udp://")
+                        || t.starts_with("http://")
+                        || t.starts_with("https://")
+                        || t.starts_with("ws://")
+                        || t.starts_with("wss://"))
+            })
+            .collect();
+        if !valid_trackers.is_empty() {
+            conf.push_str(&format!("bt-tracker={}\n", valid_trackers.join(",")));
         }
 
         let conf_path =

@@ -64,7 +64,35 @@ pub fn render_queue_page(
             changed |= ui
                 .checkbox(&mut cfg.auto_start_next, "Auto-start next")
                 .changed();
+            ui.separator();
+            ui.label("When done:");
+            egui::ComboBox::from_id_salt("post_queue_action")
+                .selected_text(cfg.post_queue_action.label())
+                .show_ui(ui, |ui| {
+                    for &pa in mdm_models::PostQueueAction::all() {
+                        if ui
+                            .selectable_value(&mut cfg.post_queue_action, pa, pa.label())
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
         });
+        if cfg.post_queue_action == mdm_models::PostQueueAction::RunCommand {
+            ui.add_space(4.0);
+            let mut cmd_str = cfg.post_queue_command.clone().unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label("Command:");
+                if ui
+                    .add(egui::TextEdit::singleline(&mut cmd_str).desired_width(340.0))
+                    .changed()
+                {
+                    cfg.post_queue_command = (!cmd_str.trim().is_empty()).then_some(cmd_str);
+                    changed = true;
+                }
+            });
+        }
         if changed {
             action = QueuePageAction::UpdateConfig(cfg);
         }

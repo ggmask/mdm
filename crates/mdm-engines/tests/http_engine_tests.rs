@@ -143,6 +143,9 @@ fn make_http_task(
         checksum_sha256: sha,
         checksum_verified: None,
         file_missing: false,
+        pinned: false,
+        trashed: false,
+        mirrors: Vec::new(),
         created_at: now,
         updated_at: now,
         started_at: Some(now),
@@ -813,4 +816,31 @@ async fn cross_origin_redirect_strips_authorization_and_cookie_headers() {
         !seen_b_cookie.load(Ordering::Relaxed),
         "Cookie leaked across origins!"
     );
+}
+
+#[test]
+fn verify_file_checksum_supports_md5_sha1_and_sha256() {
+    let dir = tempdir().expect("tempdir");
+    let p = dir.path().join("abc.txt");
+    std::fs::write(&p, b"abc").expect("write");
+
+    let (ok_md5, _, algo_md5) =
+        mdm_engines::checksum::verify_file_checksum(&p, "900150983cd24fb0d6963f7d28e17f72")
+            .expect("md5");
+    assert!(ok_md5);
+    assert_eq!(algo_md5, mdm_models::ChecksumAlgorithm::Md5);
+
+    let (ok_sha1, _, algo_sha1) =
+        mdm_engines::checksum::verify_file_checksum(&p, "a9993e364706816aba3e25717850c26c9cd0d89d")
+            .expect("sha1");
+    assert!(ok_sha1);
+    assert_eq!(algo_sha1, mdm_models::ChecksumAlgorithm::Sha1);
+
+    let (ok_sha256, _, algo_sha256) = mdm_engines::checksum::verify_file_checksum(
+        &p,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    )
+    .expect("sha256");
+    assert!(ok_sha256);
+    assert_eq!(algo_sha256, mdm_models::ChecksumAlgorithm::Sha256);
 }

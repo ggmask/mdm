@@ -29,6 +29,7 @@ use crate::pages::scheduler_page::{
 use crate::pages::settings_page::{
     SettingsPageAction, SettingsPageState, SettingsSection, render_settings_page,
 };
+use crate::pages::tools_page::{ToolsPageAction, ToolsPageState, render_tools_page};
 use crate::pages::torrents_page::{EngineTab, render_engine_downloads_page};
 use crate::pages::{NavPage, PageRenderCtx};
 use crate::theme::MdmPalette;
@@ -63,6 +64,9 @@ enum AsyncResult {
         result: Result<std::path::PathBuf, String>,
         is_installer: bool,
     },
+    GrabFinished(Result<Vec<mdm_core::grabber::GrabbedItem>, String>),
+    HfRepoLoaded(Result<mdm_core::huggingface::HfRepoDetails, String>),
+    ZipPeekLoaded(Result<Vec<mdm_core::zip_peek::RemoteZipEntry>, String>),
 }
 
 struct TrayBundle {
@@ -95,6 +99,7 @@ pub struct MdmApp {
     torrent_tab: EngineTab,
     queue_kind: QueueKind,
     scheduler_state: SchedulerPageState,
+    tools_state: ToolsPageState,
     settings_state: SettingsPageState,
 
     selected_task_id: Option<String>,
@@ -254,6 +259,7 @@ impl MdmApp {
             torrent_tab: EngineTab::All,
             queue_kind: QueueKind::General,
             scheduler_state: SchedulerPageState::default(),
+            tools_state: ToolsPageState::default(),
             settings_state: SettingsPageState::default(),
             selected_task_id: None,
             details_speed_input: "0".to_string(),
@@ -544,6 +550,43 @@ impl MdmApp {
                         }
                     }
                 }
+                AsyncResult::GrabFinished(res) => {
+                    self.tools_state.grab_busy = false;
+                    match res {
+                        Ok(items) => {
+                            self.tools_state.grab_error = None;
+                            self.tools_state.grab_results = items;
+                        }
+                        Err(e) => {
+                            self.tools_state.grab_error = Some(e);
+                        }
+                    }
+                }
+                AsyncResult::HfRepoLoaded(res) => {
+                    self.tools_state.hf_busy = false;
+                    match res {
+                        Ok(repo) => {
+                            self.tools_state.hf_error = None;
+                            self.tools_state.hf_repo_id = Some(repo.id);
+                            self.tools_state.hf_files = repo.files;
+                        }
+                        Err(e) => {
+                            self.tools_state.hf_error = Some(e);
+                        }
+                    }
+                }
+                AsyncResult::ZipPeekLoaded(res) => {
+                    self.tools_state.zip_busy = false;
+                    match res {
+                        Ok(entries) => {
+                            self.tools_state.zip_error = None;
+                            self.tools_state.zip_entries = entries;
+                        }
+                        Err(e) => {
+                            self.tools_state.zip_error = Some(e);
+                        }
+                    }
+                }
             }
         }
 
@@ -597,6 +640,7 @@ impl MdmApp {
                             auto_start: true,
                             auto_extract_archive: false,
                             duplicate_override: None,
+                            mirrors: Vec::new(),
                         };
                         self.submit_http_request(req);
                         self.push_toast(now_time, "Clipboard Download Added", cand.url, false);
@@ -624,6 +668,7 @@ impl MdmApp {
                                     auto_start: true,
                                     auto_extract_archive: false,
                                     duplicate_override: None,
+                                    mirrors: Vec::new(),
                                 };
                                 self.submit_http_request(req);
                             }
@@ -1943,6 +1988,124 @@ impl eframe::App for MdmApp {
                             let mgr = self.manager.clone();
                             self.rt.spawn(async move {
                                 let _ = mgr.delete_schedule(&id).await;
+                            });
+                        }
+                    }
+                }
+                NavPage::Tools => {
+                    match render_tools_page(
+                        ui,
+                        &palette,
+                        &self.snapshot,
+                        &mut self.tools_state,
+                    ) {
+                        ToolsPageAction::None => {}
+                        ToolsPageAction::QueueBatchUrls { urls, save_dir } => {
+                            let mgr = self.manager.clone();
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                let (added, errs) =
+                                    mgr.add_batch_downloads(urls, save_dir, true).await;
+                                let body = if errs.is_empty() {
+                                    format!("Queued {} download(s).", added.len())
+                                } else {
+                                    format!("Queued {} ({} failed).", added.len(), errs.len())
+                                };
+                                let _ = tx.send(AsyncResult::Toast {
+                                    title: "Batch Queued".into(),
+                                    body,
+                                    is_error: !errs.is_empty() && added.is_empty(),
+                                });
+                            });
+                        }
+                        ToolsPageAction::StartGrab(cfg) => {
+                            self.tools_state.grab_busy = true;
+                            self.tools_state.grab_error = None;
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                let cancel = tokio_util::sync::CancellationToken::new();
+                                let res = mdm_core::grabber::crawl_site(&cfg, cancel).await;
+                                let _ = tx.send(AsyncResult::GrabFinished(res));
+                            });
+                        }
+                        ToolsPageAction::FetchHfModel(repo_input) => {
+                            self.tools_state.hf_busy = true;
+                            self.tools_state.hf_error = None;
+                            let endpoint = self.snapshot.settings.hugging_face.endpoint.clone();
+                            let token = self
+                                .snapshot
+                                .settings
+                                .hugging_face
+                                .token_protected
+                                .as_deref()
+                                .and_then(|enc| mdm_core::unprotect_secret(enc).ok());
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                let res = mdm_core::huggingface::fetch_model_files(
+                                    &repo_input,
+                                    &endpoint,
+                                    token.as_deref(),
+                                )
+                                .await;
+                                let _ = tx.send(AsyncResult::HfRepoLoaded(res));
+                            });
+                        }
+                        ToolsPageAction::InspectRemoteZip(url) => {
+                            self.tools_state.zip_busy = true;
+                            self.tools_state.zip_error = None;
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                let res = mdm_core::zip_peek::list_remote_zip(&url, false).await;
+                                let _ = tx.send(AsyncResult::ZipPeekLoaded(res));
+                            });
+                        }
+                        ToolsPageAction::ExtractRemoteZipEntry { url, entry } => {
+                            let dest = self.snapshot.settings.general.default_download_dir.clone();
+                            let tx = self.async_tx.clone();
+                            self.rt.spawn(async move {
+                                let res = mdm_core::zip_peek::extract_remote_zip_entry(
+                                    &url, &entry, &dest, false,
+                                )
+                                .await;
+                                match res {
+                                    Ok(path) => {
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: "Extracted File".into(),
+                                            body: path.display().to_string(),
+                                            is_error: false,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(AsyncResult::Toast {
+                                            title: "Extract Failed".into(),
+                                            body: e,
+                                            is_error: true,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        ToolsPageAction::RefreshStats => {
+                            if let Ok(stats) = self.manager.load_statistics() {
+                                self.tools_state.stats = stats;
+                                self.tools_state.stats_loaded = true;
+                            }
+                        }
+                        ToolsPageAction::ClearStats => {
+                            let _ = self.manager.clear_statistics();
+                            self.tools_state.stats = Default::default();
+                            self.tools_state.stats_loaded = true;
+                        }
+                        ToolsPageAction::RestoreTask(id) => {
+                            let mgr = self.manager.clone();
+                            self.rt.spawn(async move {
+                                let _ = mgr.set_task_trashed(&id, false).await;
+                            });
+                        }
+                        ToolsPageAction::EmptyTrash => {
+                            let mgr = self.manager.clone();
+                            self.rt.spawn(async move {
+                                let _ = mgr.empty_trash().await;
                             });
                         }
                     }

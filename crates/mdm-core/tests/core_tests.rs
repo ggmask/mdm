@@ -80,6 +80,7 @@ async fn download_manager_completes_task_and_persists_across_restart() {
             auto_start: true,
             auto_extract_archive: false,
             duplicate_override: None,
+            mirrors: Vec::new(),
         })
         .await
         .expect("add download");
@@ -176,6 +177,9 @@ fn queue_enforces_concurrency_and_priority() {
             checksum_sha256: None,
             checksum_verified: None,
             file_missing: false,
+            pinned: false,
+            trashed: false,
+            mirrors: Vec::new(),
             created_at: now,
             updated_at: now,
             started_at: None,
@@ -243,6 +247,7 @@ async fn clear_failed_and_cancelled_removes_tasks_and_history_but_keeps_complete
             auto_start: true,
             auto_extract_archive: false,
             duplicate_override: None,
+            mirrors: Vec::new(),
         })
         .await
         .expect("add ok");
@@ -281,6 +286,7 @@ async fn clear_failed_and_cancelled_removes_tasks_and_history_but_keeps_complete
             auto_start: true,
             auto_extract_archive: false,
             duplicate_override: None,
+            mirrors: Vec::new(),
         })
         .await
         .expect("add fail");
@@ -318,6 +324,7 @@ async fn clear_failed_and_cancelled_removes_tasks_and_history_but_keeps_complete
             auto_start: false,
             auto_extract_archive: false,
             duplicate_override: None,
+            mirrors: Vec::new(),
         })
         .await
         .expect("add cancel");
@@ -369,6 +376,7 @@ async fn clear_finished_and_history_preserves_pending_and_queued_downloads() {
             auto_start: true,
             auto_extract_archive: false,
             duplicate_override: None,
+            mirrors: Vec::new(),
         })
         .await
         .expect("add completed");
@@ -406,6 +414,7 @@ async fn clear_finished_and_history_preserves_pending_and_queued_downloads() {
             auto_start: false,
             auto_extract_archive: false,
             duplicate_override: None,
+            mirrors: Vec::new(),
         })
         .await
         .expect("add pending");
@@ -671,6 +680,9 @@ async fn remove_task_protects_save_dir_and_refresh_url_updates_task() {
         checksum_sha256: None,
         checksum_verified: None,
         file_missing: false,
+        pinned: false,
+        trashed: false,
+        mirrors: Vec::new(),
         created_at: now,
         updated_at: now,
         started_at: None,
@@ -704,6 +716,7 @@ async fn remove_task_protects_save_dir_and_refresh_url_updates_task() {
             auto_start: false,
             auto_extract_archive: false,
             duplicate_override: None,
+            mirrors: Vec::new(),
         })
         .await
         .expect("add http");
@@ -764,6 +777,7 @@ async fn remove_task_protects_save_dir_and_refresh_url_updates_task() {
             auto_start: false,
             auto_extract_archive: false,
             duplicate_override: None,
+            mirrors: Vec::new(),
         })
         .await
         .expect_err("DuplicatePolicy::Ask must report conflict");

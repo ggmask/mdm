@@ -1,8 +1,34 @@
 use anyhow::Result;
-use mdm_models::{QueueKind, ScheduleAction, ScheduleRepeat, ScheduleRule};
+use mdm_models::{PostQueueAction, QueueKind, ScheduleAction, ScheduleRepeat, ScheduleRule};
 use rusqlite::{Connection, params};
 
 use crate::repositories::helpers::{format_dt, parse_opt_dt};
+
+fn post_action_to_str(action: PostQueueAction) -> &'static str {
+    match action {
+        PostQueueAction::None => "none",
+        PostQueueAction::ExitApp => "exit_app",
+        PostQueueAction::Sleep => "sleep",
+        PostQueueAction::Hibernate => "hibernate",
+        PostQueueAction::Shutdown => "shutdown",
+        PostQueueAction::Lock => "lock",
+        PostQueueAction::PlaySound => "play_sound",
+        PostQueueAction::RunCommand => "run_command",
+    }
+}
+
+fn post_action_from_str(s: &str) -> PostQueueAction {
+    match s {
+        "exit_app" => PostQueueAction::ExitApp,
+        "sleep" => PostQueueAction::Sleep,
+        "hibernate" => PostQueueAction::Hibernate,
+        "shutdown" => PostQueueAction::Shutdown,
+        "lock" => PostQueueAction::Lock,
+        "play_sound" => PostQueueAction::PlaySound,
+        "run_command" => PostQueueAction::RunCommand,
+        _ => PostQueueAction::None,
+    }
+}
 
 pub fn upsert_schedule(conn: &Connection, rule: &ScheduleRule) -> Result<()> {
     conn.execute(
@@ -11,8 +37,9 @@ pub fn upsert_schedule(conn: &Connection, rule: &ScheduleRule) -> Result<()> {
             id, name, enabled, action, queue_kind, target_task_id,
             start_date, start_time, stop_time, max_duration_mins,
             repeat, auto_pause_on_stop, auto_resume,
-            last_run_at, next_run_at, active_until, weekly_weekday
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            last_run_at, next_run_at, active_until, weekly_weekday,
+            post_action, post_action_command
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             enabled = excluded.enabled,
@@ -29,7 +56,9 @@ pub fn upsert_schedule(conn: &Connection, rule: &ScheduleRule) -> Result<()> {
             last_run_at = excluded.last_run_at,
             next_run_at = excluded.next_run_at,
             active_until = excluded.active_until,
-            weekly_weekday = excluded.weekly_weekday
+            weekly_weekday = excluded.weekly_weekday,
+            post_action = excluded.post_action,
+            post_action_command = excluded.post_action_command
         ",
         params![
             rule.id,
@@ -53,6 +82,8 @@ pub fn upsert_schedule(conn: &Connection, rule: &ScheduleRule) -> Result<()> {
             rule.next_run_at.map(format_dt),
             rule.active_until.map(format_dt),
             rule.weekly_weekday.map(i64::from),
+            post_action_to_str(rule.post_action),
+            rule.post_action_command,
         ],
     )?;
     Ok(())
@@ -64,7 +95,8 @@ pub fn list_schedules(conn: &Connection) -> Result<Vec<ScheduleRule>> {
         SELECT id, name, enabled, action, queue_kind, target_task_id,
                start_date, start_time, stop_time, max_duration_mins,
                repeat, auto_pause_on_stop, auto_resume,
-               last_run_at, next_run_at, active_until, weekly_weekday
+               last_run_at, next_run_at, active_until, weekly_weekday,
+               post_action, post_action_command
         FROM schedules
         ORDER BY start_time ASC, name ASC
         ",
@@ -75,6 +107,8 @@ pub fn list_schedules(conn: &Connection) -> Result<Vec<ScheduleRule>> {
         let repeat_str: String = row.get(10)?;
         let max_dur: Option<i64> = row.get(9)?;
         let weekly_wd: Option<i64> = row.get(16)?;
+        let post_action_str: Option<String> = row.get(17)?;
+        let post_action_command: Option<String> = row.get(18)?;
         Ok(ScheduleRule {
             id: row.get(0)?,
             name: row.get(1)?,
@@ -93,6 +127,11 @@ pub fn list_schedules(conn: &Connection) -> Result<Vec<ScheduleRule>> {
             next_run_at: parse_opt_dt(row.get(14)?, 14)?,
             active_until: parse_opt_dt(row.get(15)?, 15)?,
             weekly_weekday: weekly_wd.and_then(|v| u8::try_from(v).ok()),
+            post_action: post_action_str
+                .as_deref()
+                .map(post_action_from_str)
+                .unwrap_or(PostQueueAction::None),
+            post_action_command,
         })
     })?;
     let mut out = Vec::new();

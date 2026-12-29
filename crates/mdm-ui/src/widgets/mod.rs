@@ -632,6 +632,7 @@ impl AddHttpDialogState {
             auto_start: self.auto_start,
             auto_extract_archive: self.auto_extract_archive,
             duplicate_override: None,
+            mirrors: Vec::new(),
         }
     }
 
